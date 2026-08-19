@@ -11,8 +11,8 @@ separately. Please refer to the upstream repository for the canonical original v
 
 A PowerShell + WinForms tool that packages desktop shortcuts (and arbitrary files/folders)
 into `.intunewin` Win32 apps ready for upload to Microsoft Intune. It generates the install,
-uninstall and detection scripts for you, then runs `IntuneWinAppUtil.exe` to produce the
-package.
+uninstall and detection scripts for you, runs `IntuneWinAppUtil.exe` to produce the package,
+then offers to test-deploy the result locally before you upload anything.
 
 ### What it produces
 
@@ -25,62 +25,60 @@ For a given application/shortcut name, the tool creates:
 | `Detection_<Name>.ps1` | Intune detection rule (checks version `.ini` + deployed item) |
 | `<Version>.ini` | Version stamp used by the detection script |
 | `IntuneInstructions_<Name>.txt` | The exact Install/Uninstall commands to paste into Intune |
-| `<Name>.intunewin` | The packaged Win32 app |
+| `Install_<Name>.intunewin` | The packaged Win32 app |
 
 ### Deployment paths used on the endpoint
 
 - Shortcuts: `C:\Users\Public\Desktop`
 - Icons: `C:\ProgramData\ShortcutsIcons`
 - Version stamps: `C:\ProgramData\ShortcutsVersion\<Name>`
-
-### Supported modes
-
-1. **Create Shortcut** — target can be a URL, a local file path, or an MS Store app ID (`msapp`).
-2. **Copy File/Folder** — copies a chosen file or folder to the endpoint and manages it as a Win32 app.
-
+- Dropped files: whatever destination folder you choose (default `C:\Users\Public\Shortcuts`)
 
 ---
 
-## Workspaces
+## Project folders
 
-Each shortcut lives in its own **workspace folder**. The script asks you to pick that folder
-before the main window opens (the folder browser can create a new one). If the folder already
-contains a workspace, its settings and assets are loaded straight back into the GUI, so
-rebuilding or bumping the version of an existing package is a matter of opening its folder.
+You point the tool at a **project folder** — a pre-created folder per app, typed directly or
+picked with Browse (default `C:\IntunePackages`). It doubles as the output location:
 
 ```
-<Workspace>\
-  workspace.json          Saved configuration for this shortcut
-  Assets\
-    <Name>.ico            Icon, imported from wherever you browsed to
-    Payload\<item>        The file or folder to copy (copy mode)
-  Build\                  Staging folder handed to IntuneWinAppUtil.exe (rebuilt every run)
-  Output\                 .intunewin, Detection_<Name>.ps1, IntuneInstructions_<Name>.txt
-  Logs\                   One log file per packaging run
+<ProjectFolder>\
+  Install_<Name>.intunewin        The packaged Win32 app
+  Detection_<Name>.ps1            Copied out for easy upload to Intune
+  IntuneInstructions_<Name>.txt   Install/Uninstall commands to paste into Intune
+  TempWorkingDir\                 Staging area + PackagingLog.txt
 ```
 
-Assets you browse to are **copied into** `Assets\`, so the workspace stays self-contained and
-can be moved or committed elsewhere without breaking. Paths in `workspace.json` are relative
-to the workspace root.
+Everything that gets packaged is assembled in `TempWorkingDir\`, which is the folder handed to
+`IntuneWinAppUtil.exe`. It is left in place after packaging so you can inspect it, and the
+post-package window can delete it for you when you are done.
 
-The workspace is also the output location: `Output\` receives the finished `.intunewin`, the
-detection script and the Intune instructions file.
+> **Keep project folders out of user profiles.** If the folder lives under `C:\Users\...`, the
+> local test deployment cannot run — it elevates, and the admin account will not have access to
+> your profile. The tool detects this and tells you rather than failing obscurely. Use
+> `C:\IntunePackages\`, `C:\Temp\`, or a shared path.
 
-### Opening a folder that is not yet a workspace
+If a `.intunewin` for the same name already exists in the project folder, you are asked to
+confirm before it is replaced.
 
-A folder with no `workspace.json` is treated as new. The app/shortcut name is seeded from the
-folder name, and if the folder already holds a `.ico` (in `Assets\` or the root) or an item in
-`Assets\Payload\`, those are picked up automatically.
+---
 
-### Buttons
+## Supported modes
 
-- **Save Workspace** — imports the assets and writes `workspace.json` without packaging.
-- **Generate Package** — saves the workspace, then rebuilds `Build\` and produces the
-  `.intunewin` in `Output\`. A previous `.intunewin` for the same name is replaced.
-- **Open Workspace...** — choose or create the workspace folder. The main window opens first;
-  nothing can be saved or packaged until a workspace is open, so **Save Workspace** and
-  **Generate Package** stay disabled until then. Once one is open the button reads **Change...**
-  and switches to a different workspace without restarting the script.
+1. **Create Shortcut** — target can be a URL, a local `.exe` path, or an MS Store app ID
+   (AppUserModelID). Places a `.lnk` on the Public Desktop.
+2. **Copy File/Folder** — copies a chosen file or folder to the Public Desktop and manages it
+   as a Win32 app.
+3. **Drop File + Create Shortcut** — deploys a file to a destination folder of your choosing,
+   then puts a shortcut to it on the Public Desktop. Uninstall removes the file, the shortcut,
+   the icon and the version stamp.
+
+### Icons
+
+The icon field accepts `.ico`, `.png`, `.jpg` and `.jpeg`. Anything that is not already an icon
+is converted to a multi-resolution `.ico` (256, 64, 48, 32 and 16 px) at packaging time using
+`System.Drawing` — no external tools needed. A 32x32 preview appears next to the field once you
+pick a file.
 
 ---
 
@@ -88,7 +86,7 @@ folder name, and if the folder already holds a `.ico` (in `Assets\` or the root)
 
 | File | Notes |
 | --- | --- |
-| `ShortCut_CreatorV3.1.ps1` | Current version — workspace-based: one folder per shortcut holding its config, assets and output |
+| `ShortCut_CreatorV3_3.ps1` | Current version — three action modes, image-to-icon conversion, and a post-package test/cleanup window |
 
 Earlier versions (the V2 script/EXE and V3) have been removed. The original V2 implementation
 is still available in the
@@ -103,17 +101,28 @@ as the script — the script exits with an error if it is missing.
 
 - Windows with PowerShell 5.1 (WinForms / `System.Drawing`)
 - `IntuneWinAppUtil.exe` in the script directory
-- Permission to write to the chosen workspace folder
+- Permission to write to the chosen project folder
+- Local administrator rights, if you want to use the local test deployment (it prompts for UAC)
 
 ## Usage
 
 ```bash
-powershell.exe -ExecutionPolicy Bypass -File ".\ShortCut_CreatorV3.1.ps1"
+powershell.exe -ExecutionPolicy Bypass -File ".\ShortCut_CreatorV3_3.ps1"
 ```
 
-Pick the workspace folder when prompted, fill in the GUI (name, version, target, icon), then
-press **Generate Package**. The `.intunewin`, detection script and Intune instructions land in
-the workspace `Output` folder, with a log of every step in `Logs`.
+Fill in the GUI (name, version, project folder, action type, target, icon), then press
+**Generate Package**. Text fields can be typed into or browsed to, and support Ctrl+A.
+
+### After packaging
+
+A **Package Complete** window opens with two sections:
+
+- **Local test deployment** — run the Install, Detection or Uninstall script on this machine
+  before uploading. Each runs elevated via UAC, with its output and exit code shown in a console
+  pane. Handy for confirming a detection rule actually returns 0 when it should.
+- **Working file cleanup** — lists the contents of `TempWorkingDir`, with buttons to refresh,
+  open it in Explorer, or delete it. Deletion confirms first with the exact file list, and never
+  touches the project folder or the `.intunewin`.
 
 ### In Intune
 
@@ -134,12 +143,16 @@ These exact commands are also written to `IntuneInstructions_<Name>.txt` for eac
 - Added structured logging with a fallback when the log file cannot be written
 - Wrapped file/folder dialogs in error handling instead of failing silently
 - Added folder selection to the copy mode
-- Reorganised around per-shortcut workspace folders that store the config, assets and output
-- Assets are imported into the workspace so it is self-contained and reusable
-- Reopening a workspace reloads its settings and assets into the GUI
-- Build staging moved out of `%TEMP%` and into the workspace, and is kept for inspection
-- Replaced the legacy folder-tree browser with the modern Explorer folder picker
-- Fixed the exit-code check that never fired, so failed packaging is now reported
+- Added the **Drop File + Create Shortcut** mode
+- Staging moved out of `%TEMP%` into `TempWorkingDir` inside the project folder, so the build
+  files sit next to the package they produced
+- Icons can be supplied as PNG/JPG and are converted to multi-resolution `.ico` automatically,
+  with a preview in the GUI
+- Path fields are editable rather than read-only, and support Ctrl+A
+- Added the post-package window: elevated local test runs for Install/Detection/Uninstall, and
+  reviewable cleanup of the working files
+- Local testing detects project folders inside a user profile and explains the problem instead
+  of failing during elevation
 
 ## Planned improvements
 

@@ -102,6 +102,91 @@ function Convert-ImageToIco {
     $dirStream.Dispose()
 }
 
+# Ask whether the user wants to pick a file or a folder.
+# MessageBox cannot relabel its buttons, so this is a small purpose-built dialog
+# with buttons that actually say File and Folder.
+# Returns "File", "Folder", or $null when cancelled.
+function Show-FileOrFolderPrompt {
+    param (
+        [string]$Title = "Select Type",
+        [string]$Message = "Do you want to select a file or a folder?"
+    )
+
+    $Form = New-Object System.Windows.Forms.Form
+    $Form.Text = $Title
+    $Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $Form.StartPosition = 'CenterParent'
+    $Form.MinimizeBox = $false
+    $Form.MaximizeBox = $false
+    $Form.ShowInTaskbar = $false
+    $Form.ClientSize = New-Object System.Drawing.Size(360, 120)
+
+    $FontNormal = [System.Drawing.Font]::new("Microsoft Sans Serif", 10)
+
+    $picIcon = New-Object System.Windows.Forms.PictureBox
+    $picIcon.Image = [System.Drawing.SystemIcons]::Question.ToBitmap()
+    $picIcon.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::AutoSize
+    $picIcon.Left = 20
+    $picIcon.Top = 25
+    $Form.Controls.Add($picIcon)
+
+    $lblMessage = New-Object System.Windows.Forms.Label
+    $lblMessage.Text = $Message
+    $lblMessage.Left = 75
+    $lblMessage.Top = 28
+    $lblMessage.Width = $Form.ClientSize.Width - 95
+    $lblMessage.Height = 40
+    $lblMessage.Font = $FontNormal
+    $Form.Controls.Add($lblMessage)
+
+    $btnWidth = 100
+    $btnHeight = 30
+    $btnTop = $Form.ClientSize.Height - $btnHeight - 15
+
+    # DialogResult is only used as internal plumbing to carry the choice back.
+    $btnFile = New-Object System.Windows.Forms.Button
+    $btnFile.Text = "File"
+    $btnFile.Left = 35
+    $btnFile.Top = $btnTop
+    $btnFile.Width = $btnWidth
+    $btnFile.Height = $btnHeight
+    $btnFile.Font = $FontNormal
+    $btnFile.DialogResult = [System.Windows.Forms.DialogResult]::Yes
+    $Form.Controls.Add($btnFile)
+
+    $btnFolder = New-Object System.Windows.Forms.Button
+    $btnFolder.Text = "Folder"
+    $btnFolder.Left = $btnFile.Right + 5
+    $btnFolder.Top = $btnTop
+    $btnFolder.Width = $btnWidth
+    $btnFolder.Height = $btnHeight
+    $btnFolder.Font = $FontNormal
+    $btnFolder.DialogResult = [System.Windows.Forms.DialogResult]::No
+    $Form.Controls.Add($btnFolder)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = "Cancel"
+    $btnCancel.Left = $btnFolder.Right + 5
+    $btnCancel.Top = $btnTop
+    $btnCancel.Width = $btnWidth
+    $btnCancel.Height = $btnHeight
+    $btnCancel.Font = $FontNormal
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $Form.Controls.Add($btnCancel)
+
+    $Form.AcceptButton = $btnFile
+    $Form.CancelButton = $btnCancel
+
+    $dialogResult = $Form.ShowDialog()
+    $Form.Dispose()
+
+    switch ($dialogResult) {
+        ([System.Windows.Forms.DialogResult]::Yes) { return "File" }
+        ([System.Windows.Forms.DialogResult]::No)  { return "Folder" }
+        default                                    { return $null }
+    }
+}
+
 # Attach Ctrl+A select-all to any TextBox
 function Add-SelectAll {
     param([System.Windows.Forms.TextBox]$TextBox)
@@ -634,29 +719,20 @@ function Show-MainConfigurationGUI {
     $btnBrowseCopySource.Width = 100
     $btnBrowseCopySource.Height = $textBoxHeight
     $btnBrowseCopySource.Add_Click({
-         $choice = [System.Windows.Forms.MessageBox]::Show(
-        "Select File or Folder?`n`nYes = File`nNo = Folder",
-        "Select Type",
-        [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
-        [System.Windows.Forms.MessageBoxIcon]::Question
-    )
-    
-    if ($choice -eq [System.Windows.Forms.DialogResult]::Yes) {
-        # File selection
-        $selectedItem = Get-FileBrowserInput -Title "Select File to Copy" -Filter "All Files (*.*)|*.*"
-        if ($selectedItem) {
-            $txtCopySourcePath.Text = $selectedItem
+        $choice = Show-FileOrFolderPrompt -Title "Select Type" -Message "Do you want to copy a file or a folder?"
+
+        if ($choice -eq "File") {
+            $selectedItem = Get-FileBrowserInput -Title "Select File to Copy" -Filter "All Files (*.*)|*.*"
+            if ($selectedItem) {
+                $txtCopySourcePath.Text = $selectedItem
+            }
         }
-    }
-    elseif ($choice -eq [System.Windows.Forms.DialogResult]::No) {
-        # Folder selection
-        $folderBrowser = New-Object System.Windows.Forms.FolderBrowserDialog
-        $folderBrowser.Description = "Select Folder to Copy"
-        
-        if ($folderBrowser.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            $txtCopySourcePath.Text = $folderBrowser.SelectedPath
+        elseif ($choice -eq "Folder") {
+            $selectedFolder = Get-FolderBrowserInput -Title "Select Folder to Copy"
+            if ($selectedFolder) {
+                $txtCopySourcePath.Text = $selectedFolder
+            }
         }
-    }
     })
     $grpCopyFileFolder.Controls.Add($btnBrowseCopySource)
 

@@ -87,6 +87,7 @@ pick a file.
 | File | Notes |
 | --- | --- |
 | `ShortCut_CreatorV3_3.ps1` | The tool. Three action modes, image-to-icon conversion, a post-package test/cleanup window, and self-managed `IntuneWinAppUtil.exe` |
+| `start.cmd` | Double-click launcher for the script |
 | `.gitignore` | Keeps a downloaded `IntuneWinAppUtil.exe` out of the repository |
 | `LICENSE` | See [License](#license) below |
 
@@ -123,8 +124,21 @@ packaging carries on regardless.
 
 ## Usage
 
+Double-click **`start.cmd`**. It runs the script from its own folder, so it works from a
+desktop shortcut or any working directory, and it sets the execution policy for that one run
+only — nothing is changed machine-wide. No console window sits behind the GUI.
+
+If the GUI does not appear, run it with the `debug` argument to keep the console open and see
+what PowerShell reported:
+
 ```bash
-powershell.exe -ExecutionPolicy Bypass -File ".\ShortCut_CreatorV3_3.ps1"
+start.cmd debug
+```
+
+Or invoke the script directly:
+
+```bash
+powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File ".\ShortCut_CreatorV3_3.ps1"
 ```
 
 Fill in the GUI (name, version, project folder, action type, target, icon), then press

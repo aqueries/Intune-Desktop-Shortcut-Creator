@@ -102,15 +102,37 @@ function Convert-ImageToIco {
     $dirStream.Dispose()
 }
 
-# Ask whether the user wants to pick a file or a folder.
-# MessageBox cannot relabel its buttons, so this is a small purpose-built dialog
-# with buttons that actually say File and Folder.
-# Returns "File", "Folder", or $null when cancelled.
-function Show-FileOrFolderPrompt {
+# A message box with meaningful button labels. MessageBox cannot relabel its own
+# buttons, so this is a small purpose-built equivalent: an icon, a message, and
+# one button per option plus Cancel.
+# Returns the text of the button that was clicked, or $null if cancelled.
+function Show-ChoicePrompt {
     param (
-        [string]$Title = "Select Type",
-        [string]$Message = "Do you want to select a file or a folder?"
+        [Parameter(Mandatory = $true)][string[]]$Options,
+        [string]$Title = "Select",
+        [string]$Message = "",
+        [ValidateSet("Question", "Warning", "Information")][string]$IconType = "Question",
+        [int]$MessageHeight = 40
     )
+
+    $script:ChoicePromptResult = $null
+
+    $FontNormal = [System.Drawing.Font]::new("Microsoft Sans Serif", 10)
+    $btnHeight = 30
+    $btnSpacing = 8
+    $margin = 20
+
+    # Size the buttons to the longest label so nothing is clipped.
+    $allLabels = @($Options) + @("Cancel")
+    $widest = 0
+    foreach ($label in $allLabels) {
+        $w = [System.Windows.Forms.TextRenderer]::MeasureText($label, $FontNormal).Width
+        if ($w -gt $widest) { $widest = $w }
+    }
+    $btnWidth = [Math]::Max(100, $widest + 30)
+
+    $buttonRowWidth = ($allLabels.Count * $btnWidth) + (($allLabels.Count - 1) * $btnSpacing)
+    $clientWidth = [Math]::Max(400, $buttonRowWidth + ($margin * 2))
 
     $Form = New-Object System.Windows.Forms.Form
     $Form.Text = $Title
@@ -119,54 +141,53 @@ function Show-FileOrFolderPrompt {
     $Form.MinimizeBox = $false
     $Form.MaximizeBox = $false
     $Form.ShowInTaskbar = $false
-    $Form.ClientSize = New-Object System.Drawing.Size(360, 120)
+    $Form.ClientSize = New-Object System.Drawing.Size($clientWidth, ($MessageHeight + $btnHeight + 60))
 
-    $FontNormal = [System.Drawing.Font]::new("Microsoft Sans Serif", 10)
+    $icon = switch ($IconType) {
+        "Warning"     { [System.Drawing.SystemIcons]::Warning }
+        "Information" { [System.Drawing.SystemIcons]::Information }
+        default       { [System.Drawing.SystemIcons]::Question }
+    }
 
     $picIcon = New-Object System.Windows.Forms.PictureBox
-    $picIcon.Image = [System.Drawing.SystemIcons]::Question.ToBitmap()
+    $picIcon.Image = $icon.ToBitmap()
     $picIcon.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::AutoSize
-    $picIcon.Left = 20
-    $picIcon.Top = 25
+    $picIcon.Left = $margin
+    $picIcon.Top = 20
     $Form.Controls.Add($picIcon)
 
     $lblMessage = New-Object System.Windows.Forms.Label
     $lblMessage.Text = $Message
-    $lblMessage.Left = 75
-    $lblMessage.Top = 28
-    $lblMessage.Width = $Form.ClientSize.Width - 95
-    $lblMessage.Height = 40
+    $lblMessage.Left = $margin + 55
+    $lblMessage.Top = 20
+    $lblMessage.Width = $Form.ClientSize.Width - $margin - $lblMessage.Left
+    $lblMessage.Height = $MessageHeight
     $lblMessage.Font = $FontNormal
     $Form.Controls.Add($lblMessage)
 
-    $btnWidth = 100
-    $btnHeight = 30
     $btnTop = $Form.ClientSize.Height - $btnHeight - 15
+    $btnLeft = $Form.ClientSize.Width - $margin - $buttonRowWidth
+    $firstButton = $null
 
-    # DialogResult is only used as internal plumbing to carry the choice back.
-    $btnFile = New-Object System.Windows.Forms.Button
-    $btnFile.Text = "File"
-    $btnFile.Left = 35
-    $btnFile.Top = $btnTop
-    $btnFile.Width = $btnWidth
-    $btnFile.Height = $btnHeight
-    $btnFile.Font = $FontNormal
-    $btnFile.DialogResult = [System.Windows.Forms.DialogResult]::Yes
-    $Form.Controls.Add($btnFile)
-
-    $btnFolder = New-Object System.Windows.Forms.Button
-    $btnFolder.Text = "Folder"
-    $btnFolder.Left = $btnFile.Right + 5
-    $btnFolder.Top = $btnTop
-    $btnFolder.Width = $btnWidth
-    $btnFolder.Height = $btnHeight
-    $btnFolder.Font = $FontNormal
-    $btnFolder.DialogResult = [System.Windows.Forms.DialogResult]::No
-    $Form.Controls.Add($btnFolder)
+    foreach ($label in $Options) {
+        $btn = New-Object System.Windows.Forms.Button
+        $btn.Text = $label
+        $btn.Left = $btnLeft
+        $btn.Top = $btnTop
+        $btn.Width = $btnWidth
+        $btn.Height = $btnHeight
+        $btn.Font = $FontNormal
+        # DialogResult closes the form; $this.Text records which button did it.
+        $btn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $btn.Add_Click({ $script:ChoicePromptResult = $this.Text })
+        $Form.Controls.Add($btn)
+        if ($firstButton -eq $null) { $firstButton = $btn }
+        $btnLeft += $btnWidth + $btnSpacing
+    }
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = "Cancel"
-    $btnCancel.Left = $btnFolder.Right + 5
+    $btnCancel.Left = $btnLeft
     $btnCancel.Top = $btnTop
     $btnCancel.Width = $btnWidth
     $btnCancel.Height = $btnHeight
@@ -174,17 +195,14 @@ function Show-FileOrFolderPrompt {
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $Form.Controls.Add($btnCancel)
 
-    $Form.AcceptButton = $btnFile
+    $Form.AcceptButton = $firstButton
     $Form.CancelButton = $btnCancel
 
     $dialogResult = $Form.ShowDialog()
     $Form.Dispose()
 
-    switch ($dialogResult) {
-        ([System.Windows.Forms.DialogResult]::Yes) { return "File" }
-        ([System.Windows.Forms.DialogResult]::No)  { return "Folder" }
-        default                                    { return $null }
-    }
+    if ($dialogResult -eq [System.Windows.Forms.DialogResult]::Cancel) { return $null }
+    return $script:ChoicePromptResult
 }
 
 # Attach Ctrl+A select-all to any TextBox
@@ -719,7 +737,8 @@ function Show-MainConfigurationGUI {
     $btnBrowseCopySource.Width = 100
     $btnBrowseCopySource.Height = $textBoxHeight
     $btnBrowseCopySource.Add_Click({
-        $choice = Show-FileOrFolderPrompt -Title "Select Type" -Message "Do you want to copy a file or a folder?"
+        $choice = Show-ChoicePrompt -Options @("File", "Folder") -Title "Select Type" `
+                                    -Message "Do you want to copy a file or a folder?"
 
         if ($choice -eq "File") {
             $selectedItem = Get-FileBrowserInput -Title "Select File to Copy" -Filter "All Files (*.*)|*.*"
@@ -1366,10 +1385,9 @@ function Show-PostPackageGUI {
 
     $Form = New-Object System.Windows.Forms.Form
     $Form.Text = "Package Complete - $ShortcutName"
-    $Form.Width = 680
     $Form.StartPosition = 'CenterScreen'
-    $Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
-    $Form.MaximizeBox = $false
+    $Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
+    $Form.MaximizeBox = $true
     $Form.MinimizeBox = $false
     $Form.TopMost = $true
 
@@ -1377,8 +1395,25 @@ function Show-PostPackageGUI {
     $FontNormal = [System.Drawing.Font]::new("Microsoft Sans Serif", 10)
     $FontSmall  = [System.Drawing.Font]::new("Microsoft Sans Serif", 9)
 
+    # Size the window to its content. Project paths can be long, so measure them
+    # rather than guessing a fixed width and clipping. 620 keeps the widest button
+    # row from wrapping; the screen caps it so a deep path cannot run off-screen.
+    $lblProjectText = "Project folder:     $ProjectFolder"
+    $lblWorkingText = "Temp working dir:  $WorkingDir"
+    $widestText = 0
+    foreach ($t in @($lblProjectText, $lblWorkingText)) {
+        $w = [System.Windows.Forms.TextRenderer]::MeasureText($t, $FontSmall).Width
+        if ($w -gt $widestText) { $widestText = $w }
+    }
+    $minContentWidth = 620
+    $maxContentWidth = [int]([System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Width * 0.9)
+    $contentWidth = [Math]::Max($minContentWidth, $widestText + 45)
+    $contentWidth = [Math]::Min($contentWidth, $maxContentWidth)
+    $Form.ClientSize = New-Object System.Drawing.Size($contentWidth, 500)
+
     # Capture params into locals for safe closure inside scriptblocks
     $localWorkingDir  = $WorkingDir
+    $localShortcutName = $ShortcutName
     $localProjectFolder = $ProjectFolder
     $localLogFile     = $LogFile
 
@@ -1395,20 +1430,30 @@ function Show-PostPackageGUI {
     $Form.Controls.Add($lblTitle)
     $yPos += 30
 
+    # These two are the widest content on the form. They stretch with the window,
+    # and ellipsize rather than clip if it is dragged narrower than the path.
     $lblProject = New-Object System.Windows.Forms.Label
-    $lblProject.Text = "Project folder:     $ProjectFolder"
+    $lblProject.Text = $lblProjectText
     $lblProject.Left = 20
     $lblProject.Top  = $yPos
-    $lblProject.AutoSize = $true
+    $lblProject.AutoSize = $false
+    $lblProject.AutoEllipsis = $true
+    $lblProject.Width = $Form.ClientSize.Width - 40
+    $lblProject.Height = 18
+    $lblProject.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $lblProject.Font = $FontSmall
     $Form.Controls.Add($lblProject)
     $yPos += 20
 
     $lblWorking = New-Object System.Windows.Forms.Label
-    $lblWorking.Text = "Temp working dir:  $WorkingDir"
+    $lblWorking.Text = $lblWorkingText
     $lblWorking.Left = 20
     $lblWorking.Top  = $yPos
-    $lblWorking.AutoSize = $true
+    $lblWorking.AutoSize = $false
+    $lblWorking.AutoEllipsis = $true
+    $lblWorking.Width = $Form.ClientSize.Width - 40
+    $lblWorking.Height = 18
+    $lblWorking.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $lblWorking.Font = $FontSmall
     $Form.Controls.Add($lblWorking)
     $yPos += 26
@@ -1416,6 +1461,7 @@ function Show-PostPackageGUI {
     $sep1 = New-Object System.Windows.Forms.Label
     $sep1.Text = ""; $sep1.Left = 20; $sep1.Top = $yPos
     $sep1.Width = $Form.ClientSize.Width - 40; $sep1.Height = 2
+    $sep1.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $sep1.BorderStyle = [System.Windows.Forms.BorderStyle]::Fixed3D
     $Form.Controls.Add($sep1)
     $yPos += 12
@@ -1433,6 +1479,7 @@ function Show-PostPackageGUI {
     $lblTestInfo.Left = 20; $lblTestInfo.Top = $yPos
     $lblTestInfo.Width = $Form.ClientSize.Width - 40; $lblTestInfo.Height = 30
     $lblTestInfo.AutoSize = $false; $lblTestInfo.Font = $FontSmall
+    $lblTestInfo.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $Form.Controls.Add($lblTestInfo)
     $yPos += 34
 
@@ -1440,6 +1487,7 @@ function Show-PostPackageGUI {
     $txtStatus = New-Object System.Windows.Forms.RichTextBox
     $txtStatus.Left = 20; $txtStatus.Top = $yPos
     $txtStatus.Width = $Form.ClientSize.Width - 40; $txtStatus.Height = 80
+    $txtStatus.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $txtStatus.ReadOnly = $true
     $txtStatus.Font = [System.Drawing.Font]::new("Consolas", 9)
     $txtStatus.BackColor = [System.Drawing.Color]::FromArgb(30,30,30)
@@ -1451,42 +1499,72 @@ function Show-PostPackageGUI {
     $RunScript = {
         param([string]$ScriptPath, [string]$Label)
 
+        $runDir     = $localWorkingDir
+        $stagingDir = $null
+
         # ── User-profile path detection ────────────────────────────────────────
-        # If the working dir is inside a user profile (C:\Users\<anyone>\...),
-        # the elevated admin account won't have access to it. Warn and abort.
+        # If the working dir is inside a user profile (C:\Users\<anyone>\...), an
+        # elevated admin account may not be able to reach it. Offer to stage a copy
+        # under C:\Temp and run the test from there instead.
         $profilesRoot = [System.IO.Path]::GetFullPath("$env:SystemDrive\Users")
         if ($localWorkingDir.StartsWith($profilesRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Your project folder is inside a user profile:`n`n" +
-                "   $localWorkingDir`n`n" +
-                "When the test runs elevated, the admin account will not have " +
-                "access to files stored under C:\Users\$env:USERNAME.`n`n" +
-                "To test locally, move your project folder to a location both " +
-                "your standard and admin accounts can reach, for example:`n`n" +
-                "   C:\IntunePackages\`n" +
-                "   C:\Temp\`n" +
-                "   A shared network path`n`n" +
-                "Then re-run the Shortcut Creator from that new location.",
-                "Project Folder Not Accessible to Admin Account",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
-            return
+            $choice = Show-ChoicePrompt `
+                -Options @("Copy to C:\Temp and test") `
+                -Title "Project Folder Not Accessible to Admin Account" `
+                -IconType "Warning" `
+                -MessageHeight 120 `
+                -Message ("Your project folder is inside a user profile:`n`n" +
+                          "   $localWorkingDir`n`n" +
+                          "When the test runs elevated, the admin account may not have access to it. " +
+                          "The working files can be copied to C:\Temp and the test run from there. " +
+                          "The copy is deleted automatically when the test finishes.")
+
+            if ($choice -ne "Copy to C:\Temp and test") {
+                Write-Log -Message "Local test [$Label] cancelled at the C:\Temp staging prompt." -LogFile $localLogFile
+                return
+            }
+
+            $tempRoot   = Join-Path -Path $env:SystemDrive -ChildPath "Temp"
+            $stagingDir = Join-Path -Path $tempRoot -ChildPath ("ShortcutCreatorTest_" + $localShortcutName + "_" + (Get-Date).ToString("yyyyMMdd_HHmmss"))
+
+            try {
+                if (-not (Test-Path -LiteralPath $tempRoot -PathType Container)) {
+                    New-Item -ItemType Directory -Path $tempRoot -Force -ErrorAction Stop | Out-Null
+                }
+                New-Item -ItemType Directory -Path $stagingDir -Force -ErrorAction Stop | Out-Null
+                Copy-Item -Path (Join-Path -Path $localWorkingDir -ChildPath '*') -Destination $stagingDir -Recurse -Force -ErrorAction Stop
+                Write-Log -Message "Staged working files for [$Label] to: $stagingDir" -LogFile $localLogFile
+            }
+            catch {
+                [System.Windows.Forms.MessageBox]::Show(
+                    "Could not stage the working files to C:\Temp.`n`n$($_.Exception.Message)",
+                    "Staging Failed",
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                Write-Log -Message "Local test [$Label] staging failed: $($_.Exception.Message)" -LogFile $localLogFile
+                return
+            }
+
+            # Run the staged copy, not the original.
+            $runDir     = $stagingDir
+            $ScriptPath = Join-Path -Path $stagingDir -ChildPath (Split-Path -Path $ScriptPath -Leaf)
         }
         # ──────────────────────────────────────────────────────────────────────
 
         $txtStatus.Clear()
+        if ($stagingDir) { $txtStatus.AppendText("Staged working files to $stagingDir`n") }
         $txtStatus.AppendText("Running $Label as Administrator ...`n")
         [System.Windows.Forms.Application]::DoEvents()
         try {
             # Elevated processes can't redirect stdout/stderr directly, so we capture
-            # output to a temp file and read it back after the process exits.
-            $tempOut = [System.IO.Path]::GetTempFileName()
+            # output to a file and read it back after the process exits. It lives beside
+            # the scripts being run, so an admin on another account can still write it.
+            $tempOut = Join-Path -Path $runDir -ChildPath "_TestOutput_$Label.txt"
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName       = "powershell.exe"
             $psi.Arguments      = "-ExecutionPolicy Bypass -Command `"& { `$ErrorActionPreference='Continue'; & '$ScriptPath' 2>&1 | Tee-Object -FilePath '$tempOut' }`""
-            $psi.WorkingDirectory = $localWorkingDir
+            $psi.WorkingDirectory = $runDir
             $psi.Verb           = "runas"          # triggers UAC elevation
             $psi.UseShellExecute = $true           # required for runas verb
             $psi.WindowStyle    = [System.Diagnostics.ProcessWindowStyle]::Hidden
@@ -1516,6 +1594,22 @@ function Show-PostPackageGUI {
             $txtStatus.AppendText("(Did you cancel the UAC prompt?)`n")
             $txtStatus.SelectionColor = [System.Drawing.Color]::LightGreen
             Write-Log -Message "Local test [$Label] error: $($_.Exception.Message)" -LogFile $localLogFile
+        }
+        finally {
+            # Always remove the staged copy, whether the test passed, failed or threw.
+            if ($stagingDir -and (Test-Path -LiteralPath $stagingDir -PathType Container)) {
+                try {
+                    Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction Stop
+                    $txtStatus.AppendText("Cleaned up staged copy.`n")
+                    Write-Log -Message "Removed staged test folder: $stagingDir" -LogFile $localLogFile
+                }
+                catch {
+                    $txtStatus.SelectionColor = [System.Drawing.Color]::OrangeRed
+                    $txtStatus.AppendText("Could not remove staged copy: $stagingDir`n")
+                    $txtStatus.SelectionColor = [System.Drawing.Color]::LightGreen
+                    Write-Log -Message "Failed to remove staged test folder '$stagingDir': $($_.Exception.Message)" -LogFile $localLogFile
+                }
+            }
         }
     }
 
@@ -1552,6 +1646,7 @@ function Show-PostPackageGUI {
     $sep2 = New-Object System.Windows.Forms.Label
     $sep2.Text = ""; $sep2.Left = 20; $sep2.Top = $yPos
     $sep2.Width = $Form.ClientSize.Width - 40; $sep2.Height = 2
+    $sep2.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $sep2.BorderStyle = [System.Windows.Forms.BorderStyle]::Fixed3D
     $Form.Controls.Add($sep2)
     $yPos += 12
@@ -1569,6 +1664,7 @@ function Show-PostPackageGUI {
     $lblCleanupInfo.Left = 20; $lblCleanupInfo.Top = $yPos
     $lblCleanupInfo.Width = $Form.ClientSize.Width - 40; $lblCleanupInfo.Height = 28
     $lblCleanupInfo.AutoSize = $false; $lblCleanupInfo.Font = $FontSmall
+    $lblCleanupInfo.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $lblCleanupInfo.ForeColor = [System.Drawing.Color]::DimGray
     $Form.Controls.Add($lblCleanupInfo)
     $yPos += 30
@@ -1577,6 +1673,7 @@ function Show-PostPackageGUI {
     $lstFiles = New-Object System.Windows.Forms.ListBox
     $lstFiles.Left = 20; $lstFiles.Top = $yPos
     $lstFiles.Width = $Form.ClientSize.Width - 40; $lstFiles.Height = 110
+    $lstFiles.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right -bor [System.Windows.Forms.AnchorStyles]::Bottom
     $lstFiles.Font = [System.Drawing.Font]::new("Consolas", 9)
     $lstFiles.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
     $lstFiles.SelectionMode = [System.Windows.Forms.SelectionMode]::None
@@ -1607,6 +1704,7 @@ function Show-PostPackageGUI {
     $btnRefresh.Text = "↻  Refresh"
     $btnRefresh.Left = 20; $btnRefresh.Top = $yPos
     $btnRefresh.Width = 110; $btnRefresh.Height = 32; $btnRefresh.Font = $FontNormal
+    $btnRefresh.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $btnRefresh.Add_Click({ & $PopulateFileList })
     $Form.Controls.Add($btnRefresh)
 
@@ -1614,6 +1712,7 @@ function Show-PostPackageGUI {
     $btnOpenFolder.Text = "📂  Open Temp Folder"
     $btnOpenFolder.Left = $btnRefresh.Right + 10; $btnOpenFolder.Top = $yPos
     $btnOpenFolder.Width = 180; $btnOpenFolder.Height = 32; $btnOpenFolder.Font = $FontNormal
+    $btnOpenFolder.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $btnOpenFolder.Add_Click({ Start-Process explorer.exe -ArgumentList $localWorkingDir })
     $Form.Controls.Add($btnOpenFolder)
 
@@ -1624,6 +1723,7 @@ function Show-PostPackageGUI {
     $btnDelete.BackColor = [System.Drawing.Color]::FromArgb(196,43,28)
     $btnDelete.ForeColor = [System.Drawing.Color]::White
     $btnDelete.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnDelete.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $btnDelete.Add_Click({
         if (-not (Test-Path $localWorkingDir)) {
             [System.Windows.Forms.MessageBox]::Show(
@@ -1672,12 +1772,19 @@ function Show-PostPackageGUI {
     $btnClose.Text = "Close"
     $btnClose.Width = 90; $btnClose.Height = 30
     $btnClose.Left = $Form.ClientSize.Width - 110; $btnClose.Top = $yPos
+    $btnClose.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
     $btnClose.Font = $FontNormal
     $btnClose.Add_Click({ $Form.Close() })
     $Form.Controls.Add($btnClose)
 
     $yPos += $btnClose.Height + 20
     $Form.ClientSize = New-Object System.Drawing.Size($Form.ClientSize.Width, $yPos)
+
+    # Everything above is laid out for this size, so treat it as the floor. The
+    # window can be grown freely from here; the file list takes up the extra room.
+    $chromeWidth  = $Form.Width - $Form.ClientSize.Width
+    $chromeHeight = $Form.Height - $Form.ClientSize.Height
+    $Form.MinimumSize = New-Object System.Drawing.Size(($minContentWidth + $chromeWidth), ($yPos + $chromeHeight))
 
     $Form.ShowDialog() | Out-Null
 }

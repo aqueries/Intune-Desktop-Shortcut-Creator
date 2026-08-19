@@ -53,10 +53,10 @@ Everything that gets packaged is assembled in `TempWorkingDir\`, which is the fo
 `IntuneWinAppUtil.exe`. It is left in place after packaging so you can inspect it, and the
 post-package window can delete it for you when you are done.
 
-> **Keep project folders out of user profiles.** If the folder lives under `C:\Users\...`, the
-> local test deployment cannot run — it elevates, and the admin account will not have access to
-> your profile. The tool detects this and tells you rather than failing obscurely. Use
-> `C:\IntunePackages\`, `C:\Temp\`, or a shared path.
+> **Project folders inside user profiles.** If the folder lives under `C:\Users\...`, an elevated
+> admin account may not be able to reach it. Rather than blocking the local test, the tool offers
+> to copy the working files to `C:\Temp\` (creating it if needed), run the test from there, and
+> delete the copy afterwards. You can cancel instead.
 
 If a `.intunewin` for the same name already exists in the project folder, you are asked to
 confirm before it is replaced.
@@ -119,7 +119,8 @@ A **Package Complete** window opens with two sections:
 
 - **Local test deployment** — run the Install, Detection or Uninstall script on this machine
   before uploading. Each runs elevated via UAC, with its output and exit code shown in a console
-  pane. Handy for confirming a detection rule actually returns 0 when it should.
+  pane. Handy for confirming a detection rule actually returns 0 when it should. If the project
+  folder sits inside a user profile, you are offered a staged run from `C:\Temp` first.
 - **Working file cleanup** — lists the contents of `TempWorkingDir`, with buttons to refresh,
   open it in Explorer, or delete it. Deletion confirms first with the exact file list, and never
   touches the project folder or the `.intunewin`.
@@ -151,8 +152,9 @@ These exact commands are also written to `IntuneInstructions_<Name>.txt` for eac
 - Path fields are editable rather than read-only, and support Ctrl+A
 - Added the post-package window: elevated local test runs for Install/Detection/Uninstall, and
   reviewable cleanup of the working files
-- Local testing detects project folders inside a user profile and explains the problem instead
-  of failing during elevation
+- Local testing detects project folders inside a user profile and offers to stage the run from
+  `C:\Temp`, cleaning up afterwards, instead of refusing to run
+- The post-package window is resizable and sizes itself to fit long project paths
 
 ## Planned improvements
 

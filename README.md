@@ -86,23 +86,40 @@ pick a file.
 
 | File | Notes |
 | --- | --- |
-| `ShortCut_CreatorV3_3.ps1` | Current version — three action modes, image-to-icon conversion, and a post-package test/cleanup window |
+| `ShortCut_CreatorV3_3.ps1` | The tool. Three action modes, image-to-icon conversion, a post-package test/cleanup window, and self-managed `IntuneWinAppUtil.exe` |
+| `.gitignore` | Keeps a downloaded `IntuneWinAppUtil.exe` out of the repository |
+| `LICENSE` | See [License](#license) below |
 
 Earlier versions (the V2 script/EXE and V3) have been removed. The original V2 implementation
 is still available in the
 [upstream repository](https://github.com/Shehab1Noaman/Community/tree/main/ShortCut_CreatorV2).
 
-`IntuneWinAppUtil.exe` (Microsoft's Win32 Content Prep Tool) must sit in the same directory
-as the script — the script exits with an error if it is missing.
+`IntuneWinAppUtil.exe` (Microsoft's Win32 Content Prep Tool) must sit in the same directory as
+the script. **It is not distributed with this repository** — it is Microsoft's binary, and it is
+`.gitignore`d so a downloaded copy is never committed by accident. On first run the script says
+so — before you fill anything in — and offers to download it from
+[Microsoft's official repository](https://github.com/microsoft/Microsoft-Win32-Content-Prep-Tool),
+or to open that page so you can fetch it yourself.
+
+If it *is* there, the script checks weekly whether a newer build has been published and offers
+to update it. The check compares the local file's git blob hash against the one the GitHub API
+reports for the published copy, so it is exact and downloads nothing unless you say yes. Choosing
+**Keep current** suppresses the prompt for that particular build. The check is advisory only —
+if you are offline, behind a proxy, or GitHub is unreachable, it is logged and skipped, and
+packaging carries on regardless.
 
 ---
 
 ## Requirements
 
 - Windows with PowerShell 5.1 (WinForms / `System.Drawing`)
-- `IntuneWinAppUtil.exe` in the script directory
-- Permission to write to the chosen project folder
+- `IntuneWinAppUtil.exe` in the script directory — not shipped here, but the script downloads it
+  for you on first run
+- Permission to write to the script directory (so the tool can be downloaded there) and to the
+  chosen project folder
 - Local administrator rights, if you want to use the local test deployment (it prompts for UAC)
+- Internet access to github.com for the download and update check only — packaging itself is
+  entirely offline
 
 ## Usage
 
@@ -155,6 +172,10 @@ These exact commands are also written to `IntuneInstructions_<Name>.txt` for eac
 - Local testing detects project folders inside a user profile and offers to stage the run from
   `C:\Temp`, cleaning up afterwards, instead of refusing to run
 - The post-package window is resizable and sizes itself to fit long project paths
+- A missing `IntuneWinAppUtil.exe` is detected at startup and can be downloaded from Microsoft's
+  official repository, instead of failing once the form is already filled in
+- An outdated `IntuneWinAppUtil.exe` is detected too, via a weekly hash comparison against the
+  published copy, with a one-click update
 
 ## Planned improvements
 
@@ -162,7 +183,6 @@ These exact commands are also written to `IntuneInstructions_<Name>.txt` for eac
 - [ ] Start Menu shortcut support
 - [ ] Batch/CSV-driven packaging for multiple shortcuts in one run
 - [ ] Command-line/unattended mode with no GUI
-- [ ] Auto-download of `IntuneWinAppUtil.exe` if not present
 
 ## License
 

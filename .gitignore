@@ -1,0 +1,3 @@
+# Microsoft's Win32 Content Prep Tool is not distributed with this repository.
+# The script downloads it into its own folder on first run.
+IntuneWinAppUtil.exe

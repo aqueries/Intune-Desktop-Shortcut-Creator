@@ -112,7 +112,8 @@ function Show-ChoicePrompt {
         [string]$Title = "Select",
         [string]$Message = "",
         [ValidateSet("Question", "Warning", "Information")][string]$IconType = "Question",
-        [int]$MessageHeight = 40
+        [int]$MessageHeight = 40,
+        [string]$CancelText = "Cancel"
     )
 
     $script:ChoicePromptResult = $null
@@ -123,7 +124,7 @@ function Show-ChoicePrompt {
     $margin = 20
 
     # Size the buttons to the longest label so nothing is clipped.
-    $allLabels = @($Options) + @("Cancel")
+    $allLabels = @($Options) + @($CancelText)
     $widest = 0
     foreach ($label in $allLabels) {
         $w = [System.Windows.Forms.TextRenderer]::MeasureText($label, $FontNormal).Width
@@ -186,7 +187,7 @@ function Show-ChoicePrompt {
     }
 
     $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = "Cancel"
+    $btnCancel.Text = $CancelText
     $btnCancel.Left = $btnLeft
     $btnCancel.Top = $btnTop
     $btnCancel.Width = $btnWidth
@@ -203,6 +204,229 @@ function Show-ChoicePrompt {
 
     if ($dialogResult -eq [System.Windows.Forms.DialogResult]::Cancel) { return $null }
     return $script:ChoicePromptResult
+}
+
+# Microsoft's Win32 Content Prep Tool, from its official repository.
+$Script:IntuneWinAppUtilUrl  = "https://github.com/microsoft/Microsoft-Win32-Content-Prep-Tool/raw/master/IntuneWinAppUtil.exe"
+$Script:IntuneWinAppUtilPage = "https://github.com/microsoft/Microsoft-Win32-Content-Prep-Tool"
+$Script:IntuneWinAppUtilTree = "https://api.github.com/repos/microsoft/Microsoft-Win32-Content-Prep-Tool/git/trees/master"
+$Script:UpdateStateFile      = Join-Path -Path $env:LOCALAPPDATA -ChildPath "ShortcutCreator\updatecheck.json"
+$Script:UpdateCheckDays      = 7
+
+# Git's blob hash for a file: sha1("blob <bytelength>\0" + contents). The GitHub
+# tree API reports the same value, so the local copy can be compared against the
+# published one without downloading anything.
+function Get-GitBlobSha {
+    param ([Parameter(Mandatory = $true)][string]$Path)
+
+    $bytes  = [System.IO.File]::ReadAllBytes($Path)
+    $header = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)" + [char]0)
+    $buffer = New-Object byte[] ($header.Length + $bytes.Length)
+    [Array]::Copy($header, 0, $buffer, 0, $header.Length)
+    [Array]::Copy($bytes,  0, $buffer, $header.Length, $bytes.Length)
+
+    $sha1 = [System.Security.Cryptography.SHA1]::Create()
+    try   { return (($sha1.ComputeHash($buffer) | ForEach-Object { $_.ToString('x2') }) -join '') }
+    finally { $sha1.Dispose() }
+}
+
+# Download the tool to $Path. Returns $true on success.
+function Save-IntuneWinAppUtil {
+    param ([Parameter(Mandatory = $true)][string]$Path)
+
+    $targetFolder = Split-Path -Path $Path -Parent
+    # Download to a temp file first, so a failure never leaves a half-written exe
+    # sitting where the script expects a working tool.
+    $tempFile = Join-Path -Path $env:TEMP -ChildPath ("IntuneWinAppUtil_{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
+    Show-ProgressWindow -Title "Downloading..." -Message "Fetching IntuneWinAppUtil.exe from GitHub, please wait."
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Script:IntuneWinAppUtilUrl -OutFile $tempFile -UseBasicParsing -ErrorAction Stop
+
+        # Confirm we received an executable rather than an error or sign-in page.
+        $signature = New-Object byte[] 2
+        $stream = [System.IO.File]::OpenRead($tempFile)
+        try { $null = $stream.Read($signature, 0, 2) } finally { $stream.Close() }
+        if ($signature[0] -ne 0x4D -or $signature[1] -ne 0x5A) {
+            throw "The downloaded file is not a Windows executable. The download may have been redirected or blocked."
+        }
+
+        Move-Item -LiteralPath $tempFile -Destination $Path -Force -ErrorAction Stop
+        # Clear the mark-of-the-web so Windows does not block the tool on first run.
+        try { Unblock-File -LiteralPath $Path -ErrorAction Stop } catch { }
+
+        Close-ProgressWindow
+        Write-Log -Message "Downloaded IntuneWinAppUtil.exe to '$Path'." -LogFile $Script:LogFile
+        return $true
+    }
+    catch {
+        Close-ProgressWindow
+        if (Test-Path -LiteralPath $tempFile) { Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue }
+        Write-Log -Message "Failed to download IntuneWinAppUtil.exe: $($_.Exception.Message)" -LogFile $Script:LogFile
+        [System.Windows.Forms.MessageBox]::Show(
+            ("Could not download IntuneWinAppUtil.exe.`n`n$($_.Exception.Message)`n`n" +
+             "Download it manually from:`n$($Script:IntuneWinAppUtilPage)`n`nand save it into:`n   $targetFolder"),
+            "Download Failed",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        return $false
+    }
+}
+
+# Read/write the small state file used to throttle update checks and to remember
+# a version the user chose to skip.
+function Get-UpdateState {
+    if (-not (Test-Path -LiteralPath $Script:UpdateStateFile -PathType Leaf)) { return $null }
+    try { return (Get-Content -LiteralPath $Script:UpdateStateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop) }
+    catch { return $null }
+}
+
+function Set-UpdateState {
+    param ([string]$SkippedSha)
+    try {
+        $dir = Split-Path -Path $Script:UpdateStateFile -Parent
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        }
+        [PSCustomObject]@{
+            LastCheck  = (Get-Date).ToString("o")
+            SkippedSha = $SkippedSha
+        } | ConvertTo-Json | Set-Content -LiteralPath $Script:UpdateStateFile -Encoding UTF8 -ErrorAction Stop
+    }
+    catch {
+        # A missing state file only costs an extra check next time; never fail over it.
+        Write-Log -Message "Could not write update state file: $($_.Exception.Message)" -LogFile $Script:LogFile
+    }
+}
+
+# Compare the local tool against the published one and offer to update.
+# Entirely advisory: any failure here leaves the existing tool in place.
+function Update-IntuneWinAppUtil {
+    param ([Parameter(Mandatory = $true)][string]$Path)
+
+    $state = Get-UpdateState
+    if ($state -ne $null -and -not [string]::IsNullOrWhiteSpace($state.LastCheck)) {
+        try {
+            if (([DateTime]::Parse($state.LastCheck)).AddDays($Script:UpdateCheckDays) -gt (Get-Date)) {
+                Write-Log -Message "Skipping IntuneWinAppUtil.exe update check (checked within the last $($Script:UpdateCheckDays) days)." -LogFile $Script:LogFile
+                return
+            }
+        } catch { }
+    }
+
+    try {
+        $localSha = Get-GitBlobSha -Path $Path
+
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $tree = Invoke-RestMethod -Uri $Script:IntuneWinAppUtilTree -UseBasicParsing -TimeoutSec 8 `
+                                  -Headers @{ 'User-Agent' = 'ShortCut-Creator' } -ErrorAction Stop
+        $entry = $tree.tree | Where-Object { $_.path -eq 'IntuneWinAppUtil.exe' } | Select-Object -First 1
+        if ($entry -eq $null) { throw "IntuneWinAppUtil.exe was not found in the repository listing." }
+
+        Set-UpdateState -SkippedSha $(if ($state) { $state.SkippedSha } else { $null })
+
+        if ($localSha -eq $entry.sha) {
+            Write-Log -Message "IntuneWinAppUtil.exe is up to date (blob $localSha)." -LogFile $Script:LogFile
+            return
+        }
+
+        # Do not nag about a version the user has already declined.
+        if ($state -ne $null -and $state.SkippedSha -eq $entry.sha) {
+            Write-Log -Message "A newer IntuneWinAppUtil.exe is available but was previously skipped (blob $($entry.sha))." -LogFile $Script:LogFile
+            return
+        }
+
+        $localVersion = "unknown"
+        try {
+            $vi = (Get-Item -LiteralPath $Path).VersionInfo.FileVersion
+            if (-not [string]::IsNullOrWhiteSpace($vi)) { $localVersion = $vi }
+        } catch { }
+        $localSize = (Get-Item -LiteralPath $Path).Length
+
+        Write-Log -Message "IntuneWinAppUtil.exe is out of date. Local blob $localSha ($localSize bytes), published blob $($entry.sha) ($($entry.size) bytes)." -LogFile $Script:LogFile
+
+        $choice = Show-ChoicePrompt `
+            -Options @("Update now") `
+            -CancelText "Keep current" `
+            -Title "IntuneWinAppUtil.exe Update Available" `
+            -IconType "Information" `
+            -MessageHeight 105 `
+            -Message ("A newer IntuneWinAppUtil.exe is published in Microsoft's repository.`n`n" +
+                      "   Installed:  version $localVersion, $localSize bytes`n" +
+                      "   Published:  $($entry.size) bytes`n`n" +
+                      "Updating replaces the copy in the script folder. Packaging works either way.")
+
+        if ($choice -eq "Update now") {
+            if (Save-IntuneWinAppUtil -Path $Path) {
+                [System.Windows.Forms.MessageBox]::Show(
+                    "IntuneWinAppUtil.exe has been updated.",
+                    "Update Complete",
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            }
+        }
+        else {
+            # Remember this exact version so the prompt does not reappear for it.
+            Set-UpdateState -SkippedSha $entry.sha
+            Write-Log -Message "User kept the current IntuneWinAppUtil.exe; skipping blob $($entry.sha)." -LogFile $Script:LogFile
+        }
+    }
+    catch {
+        # Offline, proxied, rate-limited: none of these should stop the user working.
+        Write-Log -Message "IntuneWinAppUtil.exe update check skipped: $($_.Exception.Message)" -LogFile $Script:LogFile
+    }
+}
+
+# Verify IntuneWinAppUtil.exe is present, and offer to fetch it if it is not.
+# Returns $true when the tool is ready to use.
+function Confirm-IntuneWinAppUtil {
+    param (
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        Update-IntuneWinAppUtil -Path $Path
+        return $true
+    }
+
+    $targetFolder = Split-Path -Path $Path -Parent
+    Write-Log -Message "IntuneWinAppUtil.exe not found at '$Path'." -LogFile $Script:LogFile
+
+    $choice = Show-ChoicePrompt `
+        -Options @("Download it now", "Open download page") `
+        -Title "IntuneWinAppUtil.exe Not Found" `
+        -IconType "Warning" `
+        -MessageHeight 100 `
+        -Message ("Microsoft's Win32 Content Prep Tool is needed to build .intunewin packages, " +
+                  "and is not in the script folder:`n`n   $targetFolder`n`n" +
+                  "It can be downloaded from Microsoft's official GitHub repository.")
+
+    if ($choice -eq "Open download page") {
+        Write-Log -Message "User chose to download IntuneWinAppUtil.exe manually." -LogFile $Script:LogFile
+        try { Start-Process $Script:IntuneWinAppUtilPage } catch { }
+        [System.Windows.Forms.MessageBox]::Show(
+            "Save IntuneWinAppUtil.exe into:`n`n   $targetFolder`n`nthen run this script again.",
+            "Download Manually",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return $false
+    }
+
+    if ($choice -ne "Download it now") {
+        Write-Log -Message "User cancelled at the IntuneWinAppUtil.exe download prompt." -LogFile $Script:LogFile
+        return $false
+    }
+
+    if (-not (Save-IntuneWinAppUtil -Path $Path)) { return $false }
+
+    Set-UpdateState -SkippedSha $null
+    [System.Windows.Forms.MessageBox]::Show(
+        "IntuneWinAppUtil.exe downloaded to:`n`n   $targetFolder",
+        "Download Complete",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    return $true
 }
 
 # Attach Ctrl+A select-all to any TextBox
@@ -1014,6 +1238,14 @@ try {
 
 Write-Log -Message "Script started. Initial log file: $Script:LogFile" -LogFile $Script:LogFile
 
+# Check for the packaging tool up front, so a missing IntuneWinAppUtil.exe is dealt
+# with before the user fills in the whole form rather than after.
+$IntuneWinAppUtilPath = Join-Path -Path $PSScriptRoot -ChildPath "IntuneWinAppUtil.exe"
+if (-not (Confirm-IntuneWinAppUtil -Path $IntuneWinAppUtilPath)) {
+    Write-Log -Message "IntuneWinAppUtil.exe unavailable. Exiting script." -LogFile $Script:LogFile
+    exit 1
+}
+
 # Get all inputs from the single GUI window
 $UserInput = Show-MainConfigurationGUI
 
@@ -1045,13 +1277,10 @@ Write-Log -Message "User provided Output Folder: $($UserInput.OutputFolder)" -Lo
 Write-Log -Message "User chose Action Type: $($UserInput.ActionType)" -LogFile $Script:LogFile
 
 # Check IntuneWinAppUtil for packaging
-$IntuneWinAppUtilPath = ".\IntuneWinAppUtil.exe"
+# $IntuneWinAppUtilPath was resolved and verified at startup.
 $IntuneWinFile = Join-Path -Path $ProjectFolder -ChildPath "Install_$ShortcutName.intunewin"
 
-if (-not (Test-Path "$PSScriptRoot\$IntuneWinAppUtilPath")) {
-    Show-ErrorAndExit -Message "IntuneWinAppUtil.exe not found at '$PSScriptRoot\$IntuneWinAppUtilPath'. Please place it in the script's directory."`
-                      -LogMessage "IntuneWinAppUtil.exe not found. Exiting script." -LogFile $Script:LogFile
-} elseif (Test-Path $IntuneWinFile) {
+if (Test-Path $IntuneWinFile) {
     if (-not (DeleteFileWithConfirmation -FilePath $IntuneWinFile -LogFile $Script:LogFile -FileNameForPrompt "$ShortcutName.intunewin")) {
         Show-ErrorAndExit -Message "Failed to delete existing .intunewin file. Exiting." `
                           -LogMessage "Failed to delete existing .intunewin file. Exiting." -LogFile $Script:LogFile

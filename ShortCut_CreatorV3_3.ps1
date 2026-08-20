@@ -3,6 +3,120 @@
 #region Add Required Assemblies
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
+# WinForms' FolderBrowserDialog is the old Win95-style tree. The modern Explorer
+# folder picker is the Vista+ common item dialog (IFileOpenDialog with the
+# "pick folders" option), which .NET Framework never exposes, so bind it directly.
+if (-not ([System.Management.Automation.PSTypeName]'ShortcutCreator.ModernFolderPicker').Type) {
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace ShortcutCreator
+{
+    // Only the members used below carry real signatures; the rest are placeholders
+    // that keep the vtable slots in the correct order and are never called.
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IFileDialog
+    {
+        // IModalWindow
+        [PreserveSig] int Show(IntPtr parent);
+        // IFileDialog
+        void SetFileTypes();
+        void SetFileTypeIndex();
+        void GetFileTypeIndex();
+        void Advise();
+        void Unadvise();
+        void SetOptions(uint fos);
+        void GetOptions(out uint fos);
+        void SetDefaultFolder(IShellItem psi);
+        void SetFolder(IShellItem psi);
+        void GetFolder();
+        void GetCurrentSelection();
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetFileName();
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+        void SetFileNameLabel();
+        void GetResult(out IShellItem ppsi);
+        void AddPlace();
+        void SetDefaultExtension();
+        void Close();
+        void SetClientGuid();
+        void ClearClientData();
+        void SetFilter();
+    }
+
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IShellItem
+    {
+        void BindToHandler();
+        void GetParent();
+        void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+        void GetAttributes();
+        void Compare();
+    }
+
+    [ComImport, ClassInterface(ClassInterfaceType.None), Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    internal class FileOpenDialog { }
+
+    public static class ModernFolderPicker
+    {
+        private const uint FOS_PICKFOLDERS      = 0x00000020;
+        private const uint FOS_FORCEFILESYSTEM  = 0x00000040;
+        private const uint FOS_PATHMUSTEXIST    = 0x00000800;
+        private const uint SIGDN_FILESYSPATH    = 0x80058000;
+        private const int  S_OK                 = 0;
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+        private static extern void SHCreateItemFromParsingName(
+            [MarshalAs(UnmanagedType.LPWStr)] string pszPath,
+            IntPtr pbc,
+            [MarshalAs(UnmanagedType.LPStruct)] Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
+
+        // Returns the selected folder, or null when the user cancels.
+        public static string Show(string title, string initialDirectory, IntPtr owner)
+        {
+            IFileDialog dialog = (IFileDialog)(new FileOpenDialog());
+            try
+            {
+                uint options;
+                dialog.GetOptions(out options);
+                dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+
+                if (!string.IsNullOrEmpty(title)) { dialog.SetTitle(title); }
+                dialog.SetOkButtonLabel("Select Folder");
+
+                if (!string.IsNullOrEmpty(initialDirectory) && System.IO.Directory.Exists(initialDirectory))
+                {
+                    try
+                    {
+                        IShellItem start;
+                        SHCreateItemFromParsingName(initialDirectory, IntPtr.Zero, typeof(IShellItem).GUID, out start);
+                        if (start != null) { dialog.SetFolder(start); }
+                    }
+                    catch { /* an unreachable start folder is not worth failing over */ }
+                }
+
+                if (dialog.Show(owner) != S_OK) { return null; }
+
+                IShellItem result;
+                dialog.GetResult(out result);
+                string path;
+                result.GetDisplayName(SIGDN_FILESYSPATH, out path);
+                Marshal.ReleaseComObject(result);
+                return path;
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(dialog);
+            }
+        }
+    }
+}
+'@
+}
 #endregion
 
 # Ensure the script is running in the correct directory
@@ -102,6 +216,21 @@ function Convert-ImageToIco {
     $dirStream.Dispose()
 }
 
+# Bring a window to the front once, without pinning it there. Leaving TopMost on
+# would park the whole app above every other window for as long as it is open,
+# which stops the user putting anything else on top of it. Flicking TopMost on and
+# straight back off raises the window past the foreground lock, then hands normal
+# Z-order behaviour back to Windows.
+function Show-FormInForeground {
+    param ([Parameter(Mandatory = $true)][System.Windows.Forms.Form]$Form)
+
+    if ($Form.IsDisposed) { return }
+    $Form.TopMost = $true
+    $Form.Activate()
+    $Form.BringToFront()
+    $Form.TopMost = $false
+}
+
 # A message box with meaningful button labels. MessageBox cannot relabel its own
 # buttons, so this is a small purpose-built equivalent: an icon, a message, and
 # one button per option plus Cancel.
@@ -113,7 +242,11 @@ function Show-ChoicePrompt {
         [string]$Message = "",
         [ValidateSet("Question", "Warning", "Information")][string]$IconType = "Question",
         [int]$MessageHeight = 40,
-        [string]$CancelText = "Cancel"
+        [string]$CancelText = "Cancel",
+        # Pass the form this prompt was raised from. An owned window always sits
+        # above its owner, so without this the prompt is shoved behind any parent
+        # that has TopMost set — it flashes up, vanishes, and the caller looks hung.
+        [System.Windows.Forms.Form]$Owner = $null
     )
 
     $script:ChoicePromptResult = $null
@@ -143,6 +276,12 @@ function Show-ChoicePrompt {
     $Form.MaximizeBox = $false
     $Form.ShowInTaskbar = $false
     $Form.ClientSize = New-Object System.Drawing.Size($clientWidth, ($MessageHeight + $btnHeight + 60))
+    # CenterParent has no parent to centre on when the prompt is unowned, and
+    # nothing guarantees it lands on top, so raise it once as it opens instead.
+    if (-not $Owner) {
+        $Form.StartPosition = 'CenterScreen'
+        $Form.Add_Shown({ Show-FormInForeground -Form $this })
+    }
 
     $icon = switch ($IconType) {
         "Warning"     { [System.Drawing.SystemIcons]::Warning }
@@ -199,7 +338,7 @@ function Show-ChoicePrompt {
     $Form.AcceptButton = $firstButton
     $Form.CancelButton = $btnCancel
 
-    $dialogResult = $Form.ShowDialog()
+    if ($Owner) { $dialogResult = $Form.ShowDialog($Owner) } else { $dialogResult = $Form.ShowDialog() }
     $Form.Dispose()
 
     if ($dialogResult -eq [System.Windows.Forms.DialogResult]::Cancel) { return $null }
@@ -477,36 +616,53 @@ function Get-FileBrowserInput {
     }
 }
 
-# Function to display a GUI popup for folder selection
+# Function to display a GUI popup for folder selection.
+# Uses the modern Explorer picker; falls back to the legacy tree if unavailable.
 function Get-FolderBrowserInput {
     param (
         [string]$Title,
-        [string]$InitialDirectory = (Get-Location).Path
+        [string]$InitialDirectory = (Get-Location).Path,
+        [System.IntPtr]$OwnerHandle = [System.IntPtr]::Zero
     )
     Write-Log -Message "Get-FolderBrowserInput called. Title: '$Title', InitialDirectory: '$InitialDirectory'" -LogFile $Script:LogFile
 
     try {
-        $FolderBrowserDialog = New-Object System.Windows.Forms.FolderBrowserDialog
-        $FolderBrowserDialog.Description = $Title
-        $FolderBrowserDialog.SelectedPath = $InitialDirectory
-        $FolderBrowserDialog.ShowNewFolderButton = $true
+        $selectedPath = [ShortcutCreator.ModernFolderPicker]::Show($Title, $InitialDirectory, $OwnerHandle)
 
-        $dialogResult = $FolderBrowserDialog.ShowDialog()
-        Write-Log -Message "Folder dialog result: '$dialogResult'" -LogFile $Script:LogFile
-
-        if ($dialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
-            Write-Log -Message "Selected folder: '$($FolderBrowserDialog.SelectedPath)'" -LogFile $Script:LogFile
-            return $FolderBrowserDialog.SelectedPath
-        } else {
+        if ([string]::IsNullOrWhiteSpace($selectedPath)) {
             Write-Log -Message "Folder selection cancelled." -LogFile $Script:LogFile
             return $null # User cancelled
         }
+
+        Write-Log -Message "Selected folder: '$selectedPath'" -LogFile $Script:LogFile
+        return $selectedPath
     }
     catch {
-        $errorMessage = "Error in Get-FolderBrowserInput: $($_.Exception.Message)"
-        Write-Log -Message $errorMessage -LogFile $Script:LogFile
-        [System.Windows.Forms.MessageBox]::Show($errorMessage, "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-        return $null
+        Write-Log -Message "Modern folder picker failed, falling back to FolderBrowserDialog. Error: $($_.Exception.Message)" -LogFile $Script:LogFile
+
+        try {
+            $FolderBrowserDialog = New-Object System.Windows.Forms.FolderBrowserDialog
+            $FolderBrowserDialog.Description = $Title
+            $FolderBrowserDialog.SelectedPath = $InitialDirectory
+            $FolderBrowserDialog.ShowNewFolderButton = $true
+
+            $dialogResult = $FolderBrowserDialog.ShowDialog()
+            Write-Log -Message "Folder dialog result: '$dialogResult'" -LogFile $Script:LogFile
+
+            if ($dialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
+                Write-Log -Message "Selected folder: '$($FolderBrowserDialog.SelectedPath)'" -LogFile $Script:LogFile
+                return $FolderBrowserDialog.SelectedPath
+            } else {
+                Write-Log -Message "Folder selection cancelled." -LogFile $Script:LogFile
+                return $null # User cancelled
+            }
+        }
+        catch {
+            $errorMessage = "Error in Get-FolderBrowserInput: $($_.Exception.Message)"
+            Write-Log -Message $errorMessage -LogFile $Script:LogFile
+            [System.Windows.Forms.MessageBox]::Show($errorMessage, "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            return $null
+        }
     }
 }
 
@@ -584,7 +740,6 @@ function Show-ProgressWindow {
     $Form.MinimizeBox = $false
     $Form.MaximizeBox = $false
     $Form.ControlBox = $false
-    $Form.TopMost = $true
 
     $Label = New-Object System.Windows.Forms.Label
     $Label.Text = $Message
@@ -605,6 +760,9 @@ function Show-ProgressWindow {
 
     $Script:ProgressForm = $Form
     $Script:ProgressForm.Show() | Out-Null
+    # Raised once so it is not lost behind another window, but not pinned there —
+    # packaging can take a while and the user is free to work over the top of it.
+    Show-FormInForeground -Form $Script:ProgressForm
     # This is crucial: allow the form to render before blocking operations start
     [System.Windows.Forms.Application]::DoEvents()
 }
@@ -622,15 +780,15 @@ function Close-ProgressWindow {
 function Show-MainConfigurationGUI {
     $Form = New-Object System.Windows.Forms.Form
     $Form.Text = "Shortcut Creator"
-    $Form.Size = New-Object System.Drawing.Size(700, 600)
-    $Form.MinimumSize = $Form.Size
+    $Form.Size = New-Object System.Drawing.Size(700, 700)
     $Form.StartPosition = 'CenterScreen'
-    $Form.MaximizeBox = $false
+    $Form.MaximizeBox = $true
     $Form.MinimizeBox = $false
-    $Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
+    $Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
 
     $FontHeader = [System.Drawing.Font]::new("Microsoft Sans Serif", 12, [System.Drawing.FontStyle]::Bold)
     $FontNormal = [System.Drawing.Font]::new("Microsoft Sans Serif", 10)
+    $FontSmallGui = [System.Drawing.Font]::new("Microsoft Sans Serif", 8)
 
     $yPos = 20
     $labelHeight = 20
@@ -714,7 +872,7 @@ function Show-MainConfigurationGUI {
     $btnBrowseOutput.Width = 100
     $btnBrowseOutput.Height = $textBoxHeight
     $btnBrowseOutput.Add_Click({
-        $selectedFolder = Get-FolderBrowserInput -Title "Select Project Base Folder" -InitialDirectory $txtOutputFolder.Text
+        $selectedFolder = Get-FolderBrowserInput -Title "Select Project Base Folder" -InitialDirectory $txtOutputFolder.Text -OwnerHandle $Form.Handle
         if ($selectedFolder) {
             $txtOutputFolder.Text = $selectedFolder
         }
@@ -755,6 +913,87 @@ function Show-MainConfigurationGUI {
     $rbDropFileShortcut.AutoSize = $true
     $grpActionType.Controls.Add($rbDropFileShortcut)
     $yPos += $grpActionType.Height + $controlSpacing
+    #endregion
+
+    #region -- Deployment Scope and Locations --
+    $grpDeployment = New-Object System.Windows.Forms.GroupBox
+    $grpDeployment.Text = "Deployment"
+    $grpDeployment.Left = 20
+    $grpDeployment.Top = $yPos
+    $grpDeployment.Width = $Form.ClientSize.Width - 40
+    $grpDeployment.Height = 95
+    $grpDeployment.Font = $FontNormal
+    $Form.Controls.Add($grpDeployment)
+
+    $lblScope = New-Object System.Windows.Forms.Label
+    $lblScope.Text = "Install for:"
+    $lblScope.Left = 20
+    $lblScope.Top = 24
+    $lblScope.AutoSize = $true
+    $lblScope.Font = $FontNormal
+    $grpDeployment.Controls.Add($lblScope)
+
+    $rbScopeSystem = New-Object System.Windows.Forms.RadioButton
+    $rbScopeSystem.Text = "All users (system)"
+    $rbScopeSystem.Left = $lblScope.Right + 10
+    $rbScopeSystem.Top = 22
+    $rbScopeSystem.AutoSize = $true
+    $rbScopeSystem.Checked = $true
+    $grpDeployment.Controls.Add($rbScopeSystem)
+
+    $rbScopeUser = New-Object System.Windows.Forms.RadioButton
+    $rbScopeUser.Text = "Current user (%APPDATA%)"
+    $rbScopeUser.Left = $rbScopeSystem.Right + 25
+    $rbScopeUser.Top = 22
+    $rbScopeUser.AutoSize = $true
+    $grpDeployment.Controls.Add($rbScopeUser)
+
+    $lblPlaceIn = New-Object System.Windows.Forms.Label
+    $lblPlaceIn.Text = "Place in:"
+    $lblPlaceIn.Left = 20
+    $lblPlaceIn.Top = 56
+    $lblPlaceIn.AutoSize = $true
+    $lblPlaceIn.Font = $FontNormal
+    $grpDeployment.Controls.Add($lblPlaceIn)
+
+    $chkDesktop = New-Object System.Windows.Forms.CheckBox
+    $chkDesktop.Text = "Desktop"
+    $chkDesktop.Left = $rbScopeSystem.Left
+    $chkDesktop.Top = 54
+    $chkDesktop.AutoSize = $true
+    $chkDesktop.Checked = $true
+    $grpDeployment.Controls.Add($chkDesktop)
+
+    $chkStartMenu = New-Object System.Windows.Forms.CheckBox
+    $chkStartMenu.Text = "Start Menu"
+    $chkStartMenu.Left = $rbScopeUser.Left
+    $chkStartMenu.Top = 54
+    $chkStartMenu.AutoSize = $true
+    $grpDeployment.Controls.Add($chkStartMenu)
+
+    $lblScopeHint = New-Object System.Windows.Forms.Label
+    $lblScopeHint.Text = ""
+    $lblScopeHint.Left = $chkStartMenu.Right + 20
+    $lblScopeHint.Top = 56
+    $lblScopeHint.Width = $grpDeployment.ClientSize.Width - $chkStartMenu.Right - 30
+    $lblScopeHint.Height = 30
+    $lblScopeHint.Font = $FontSmallGui
+    $lblScopeHint.ForeColor = [System.Drawing.Color]::DimGray
+    $grpDeployment.Controls.Add($lblScopeHint)
+
+    # Copying a file into the Start Menu is not meaningful, so that option only
+    # applies to the two modes that actually create a shortcut.
+    $UpdateDeploymentOptions = {
+        if ($rbScopeUser.Checked) {
+            $lblScopeHint.Text = "Assign as a User-context app in Intune."
+        } else {
+            $lblScopeHint.Text = "Assign as a System-context app in Intune."
+        }
+    }
+
+    $rbScopeSystem.Add_CheckedChanged($UpdateDeploymentOptions)
+    $rbScopeUser.Add_CheckedChanged($UpdateDeploymentOptions)
+    $yPos += $grpDeployment.Height + $controlSpacing
     #endregion
 
     #region -- Shortcut Options (Conditional Visibility) --
@@ -961,7 +1200,7 @@ function Show-MainConfigurationGUI {
     $btnBrowseCopySource.Width = 100
     $btnBrowseCopySource.Height = $textBoxHeight
     $btnBrowseCopySource.Add_Click({
-        $choice = Show-ChoicePrompt -Options @("File", "Folder") -Title "Select Type" `
+        $choice = Show-ChoicePrompt -Owner $Form -Options @("File", "Folder") -Title "Select Type" `
                                     -Message "Do you want to copy a file or a folder?"
 
         if ($choice -eq "File") {
@@ -971,7 +1210,7 @@ function Show-MainConfigurationGUI {
             }
         }
         elseif ($choice -eq "Folder") {
-            $selectedFolder = Get-FolderBrowserInput -Title "Select Folder to Copy"
+            $selectedFolder = Get-FolderBrowserInput -Title "Select Folder to Copy" -OwnerHandle $Form.Handle
             if ($selectedFolder) {
                 $txtCopySourcePath.Text = $selectedFolder
             }
@@ -1056,7 +1295,7 @@ function Show-MainConfigurationGUI {
     $btnBrowseDropDest.Width = 100
     $btnBrowseDropDest.Height = $textBoxHeight
     $btnBrowseDropDest.Add_Click({
-        $selectedFolder = Get-FolderBrowserInput -Title "Select Destination Folder" -InitialDirectory $txtDropDestFolder.Text
+        $selectedFolder = Get-FolderBrowserInput -Title "Select Destination Folder" -InitialDirectory $txtDropDestFolder.Text -OwnerHandle $Form.Handle
         if ($selectedFolder) { $txtDropDestFolder.Text = $selectedFolder }
     })
     $grpDropFileShortcut.Controls.Add($btnBrowseDropDest)
@@ -1115,34 +1354,77 @@ function Show-MainConfigurationGUI {
         $grpCopyFileFolder.Visible = $rbCopyFileFolder.Checked
         $grpShortcutOptions.Visible = $false
         $grpDropFileShortcut.Visible = $false
+        & $UpdateDeploymentOptions
     })
     $rbDropFileShortcut.Add_CheckedChanged({
         $grpDropFileShortcut.Visible = $rbDropFileShortcut.Checked
         $grpShortcutOptions.Visible = $false
         $grpCopyFileFolder.Visible = $false
+        & $UpdateDeploymentOptions
     })
 
     $grpDropFileShortcut.Visible = $false
+    & $UpdateDeploymentOptions
     #endregion
 
     #region -- Action Buttons --
+    # The three mode group boxes share a top edge, so the window has to clear the
+    # tallest of them whichever one is currently showing.
+    $tallestGroupBottom = (@($grpShortcutOptions.Bottom, $grpCopyFileFolder.Bottom, $grpDropFileShortcut.Bottom) |
+                           Measure-Object -Maximum).Maximum
+    $buttonRowHeight = 35
+    $Form.ClientSize = New-Object System.Drawing.Size(
+        $Form.ClientSize.Width,
+        ($tallestGroupBottom + 20 + $buttonRowHeight + 20))
+
     $btnGenerate = New-Object System.Windows.Forms.Button
     $btnGenerate.Text = "Generate Package"
-    $btnGenerate.Left = $Form.ClientSize.Width - 250
-    $btnGenerate.Top = $Form.ClientSize.Height - 60
-    $btnGenerate.Width = 120
-    $btnGenerate.Height = 35
+    $btnGenerate.Width = 130
+    $btnGenerate.Height = $buttonRowHeight
     $btnGenerate.Font = $FontNormal
     $Form.Controls.Add($btnGenerate)
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = "Cancel"
-    $btnCancel.Left = $btnGenerate.Right + 10
-    $btnCancel.Top = $Form.ClientSize.Height - 60
     $btnCancel.Width = 100
-    $btnCancel.Height = 35
+    $btnCancel.Height = $buttonRowHeight
     $btnCancel.Font = $FontNormal
     $Form.Controls.Add($btnCancel)
+
+    $btnCancel.Left = $Form.ClientSize.Width - $btnCancel.Width - 20
+    $btnGenerate.Left = $btnCancel.Left - $btnGenerate.Width - 10
+    $btnGenerate.Top = $Form.ClientSize.Height - $buttonRowHeight - 20
+    $btnCancel.Top = $btnGenerate.Top
+
+    # Anchors go on only now the form is its final size. Applied earlier, every
+    # Bottom-anchored control would shift by the difference between the starting
+    # height and this one and end up off the bottom of the window.
+    $anchorTLR = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    foreach ($c in @($txtOutputFolder, $grpActionType, $grpDeployment,
+                     $grpShortcutOptions, $grpCopyFileFolder, $grpDropFileShortcut)) {
+        $c.Anchor = $anchorTLR
+    }
+    # Controls inside the group boxes stretch with their parent.
+    foreach ($c in @($txtTargetValue, $txtIconPath, $txtCopySourcePath,
+                     $txtDropSourceFile, $txtDropDestFolder, $txtDropIconPath)) {
+        $c.Anchor = $anchorTLR
+    }
+    $anchorTR = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    foreach ($c in @($btnBrowseOutput, $btnBrowseTarget, $btnBrowseIcon, $picIconPreview,
+                     $btnBrowseCopySource, $btnBrowseDropSource, $btnBrowseDropDest,
+                     $btnBrowseDropIcon, $picDropIconPreview)) {
+        $c.Anchor = $anchorTR
+    }
+    $anchorBR = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+    $btnGenerate.Anchor = $anchorBR
+    $btnCancel.Anchor = $anchorBR
+
+    # The current layout is the smallest sensible size; growing from here is fine.
+    $chromeWidth  = $Form.Width - $Form.ClientSize.Width
+    $chromeHeight = $Form.Height - $Form.ClientSize.Height
+    $Form.MinimumSize = New-Object System.Drawing.Size(
+        ($Form.ClientSize.Width + $chromeWidth),
+        ($Form.ClientSize.Height + $chromeHeight))
 
     $script:FormResult = $null
 
@@ -1154,6 +1436,10 @@ function Show-MainConfigurationGUI {
         if ([string]::IsNullOrWhiteSpace($txtShortcutVersion.Text)) { $errors += "Version is required." }
         if ([string]::IsNullOrWhiteSpace($txtOutputFolder.Text)) { $errors += "Output Folder is required." }
         elseif (-not (Test-Path $txtOutputFolder.Text -PathType Container)) { $errors += "Output Folder does not exist." }
+
+        if (-not $chkDesktop.Checked -and -not $chkStartMenu.Checked) {
+            $errors += "Choose at least one location to place the shortcut in (Desktop or Start Menu)."
+        }
 
         if ($rbCreateShortcut.Checked) {
             if ([string]::IsNullOrWhiteSpace($txtTargetValue.Text)) { $errors += "Shortcut Target Value is required." }
@@ -1194,6 +1480,9 @@ function Show-MainConfigurationGUI {
             ShortcutName        = $txtShortcutName.Text.Trim()
             ShortcutVersion     = $txtShortcutVersion.Text.Trim()
             OutputFolder        = $txtOutputFolder.Text.Trim()
+            DeployScope         = if ($rbScopeUser.Checked) { "User" } else { "System" }
+            PlaceOnDesktop      = $chkDesktop.Checked
+            PlaceInStartMenu    = $chkStartMenu.Checked
             ActionType          = if ($rbCreateShortcut.Checked) { "CreateShortCut" } elseif ($rbCopyFileFolder.Checked) { "CopyFileFolder" } else { "DropFileShortcut" }
             ShortcutTargetType = if ($rbCreateShortcut.Checked) {
                                      if ($rbTargetURL.Checked) { "URL" }
@@ -1308,9 +1597,38 @@ $InstructionsFilePath = Join-Path -Path $ProjectFolder -ChildPath "IntuneInstruc
 $ShortcutVersionInstallPath = Join-Path -Path $WorkingDir -ChildPath "$ShortcutVersion.ini"
 
 # Generate common paths for installation scripts
-$PublicDesktopFolder = "C:\Users\Public\Desktop"
-$ShortcutIconPath = "C:\ProgramData\ShortcutsIcons"
-$ShortcutVersionPath = "C:\ProgramData\ShortcutsVersion\$ShortcutName"
+# Endpoint paths differ by scope. For per-user installs these must stay unexpanded
+# so they resolve for whoever the app installs for -- the strings below are emitted
+# verbatim into the generated scripts, which expand them at deployment time.
+$IsPerUser = ($UserInput.DeployScope -eq "User")
+
+if ($IsPerUser) {
+    $PublicDesktopFolder = '$env:USERPROFILE\Desktop'
+    $StartMenuFolder     = '$env:APPDATA\Microsoft\Windows\Start Menu\Programs'
+    $ShortcutIconPath    = '$env:APPDATA\ShortcutsIcons'
+    $ShortcutVersionPath = '$env:APPDATA\ShortcutsVersion\' + $ShortcutName
+    $IconLocationRoot    = '%APPDATA%\ShortcutsIcons'
+    $IntuneContext       = "User"
+} else {
+    $PublicDesktopFolder = 'C:\Users\Public\Desktop'
+    $StartMenuFolder     = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs'
+    $ShortcutIconPath    = 'C:\ProgramData\ShortcutsIcons'
+    $ShortcutVersionPath = 'C:\ProgramData\ShortcutsVersion\' + $ShortcutName
+    $IconLocationRoot    = '%ALLUSERSPROFILE%\ShortcutsIcons'
+    $IntuneContext       = "System"
+}
+
+# Where the .lnk (or copied item) is placed on the endpoint.
+$DeployFolders = @()
+if ($UserInput.PlaceOnDesktop)   { $DeployFolders += $PublicDesktopFolder }
+if ($UserInput.PlaceInStartMenu) { $DeployFolders += $StartMenuFolder }
+if ($DeployFolders.Count -eq 0)  { $DeployFolders += $PublicDesktopFolder }
+
+# A PowerShell array literal for the generated scripts, e.g. "C:\...", "$env:APPDATA\..."
+$DeployFoldersLiteral = (($DeployFolders | ForEach-Object { '"' + $_ + '"' }) -join ', ')
+
+Write-Log -Message "Deployment scope: $($UserInput.DeployScope) (Intune $IntuneContext context)" -LogFile $Script:LogFile
+Write-Log -Message "Deployment folders: $($DeployFolders -join ' ; ')" -LogFile $Script:LogFile
 $CopyFile = $UserInput.CopySourcePath # Use value from GUI
 
 # Create Version file for Intune
@@ -1328,6 +1646,13 @@ Intune Packaging Instructions for $ShortcutName :
 Install Command: powershell.exe -ExecutionPolicy Bypass -File ".\Install_$ShortcutName.ps1"
 Uninstall Command: powershell.exe -ExecutionPolicy Bypass -File ".\Uninstall_$ShortcutName.ps1"
 Detection Rules: Check Detection Script
+
+Install behaviour: $IntuneContext
+  Set "Install behavior" to $IntuneContext on the Program tab, otherwise the paths
+  below will not resolve for the intended user.
+
+Deploys to:
+$(($DeployFolders | ForEach-Object { "  $_" }) -join "`r`n")
 "@ | Set-Content -Path $InstructionsFilePath
 Write-Log -Message "Created Instructions file: $InstructionsFilePath" -LogFile $Script:LogFile
 
@@ -1367,11 +1692,25 @@ if ($UserInput.ActionType -eq "CopyFileFolder") {
 
     # Create Install file for Intune - File / Folder
     @"
-    # Install_$ShortcutName.ps1
-    # Copy the item to the Public Desktop folder
-    Copy-Item -Path ".\$NewFileNameWithExtension" -Destination "$PublicDesktopFolder" -Recurse -Force -ErrorAction Stop
-    if (-not (Test-Path "$ShortcutVersionPath")){New-Item -ItemType Directory -Path "$ShortcutVersionPath" -Force | Out-Null}
-    Copy-Item -Path ".\$ShortcutVersion.ini" -Destination "$ShortcutVersionPath" -Recurse -Force -ErrorAction Stop
+# Install_$ShortcutName.ps1
+# Copy the item into place ($($UserInput.DeployScope) scope)
+
+# Source files sit beside this script. Resolve them against the script's own
+# folder rather than ".\", which points at whatever working directory the caller
+# happened to have - that is the content folder under Intune, but not when the
+# script is run by hand or elevated, where it becomes C:\Windows\System32.
+`$SourceDir = if (`$PSScriptRoot) { `$PSScriptRoot } else { Split-Path -Parent `$MyInvocation.MyCommand.Definition }
+
+`$Destinations   = @($DeployFoldersLiteral)
+`$VersionFolder  = "$ShortcutVersionPath"
+
+foreach (`$dest in `$Destinations) {
+    if (-not (Test-Path `$dest)) { New-Item -ItemType Directory -Path `$dest -Force | Out-Null }
+    Copy-Item -Path (Join-Path `$SourceDir "$NewFileNameWithExtension") -Destination `$dest -Recurse -Force -ErrorAction Stop
+}
+
+if (-not (Test-Path `$VersionFolder)) { New-Item -ItemType Directory -Path `$VersionFolder -Force | Out-Null }
+Copy-Item -Path (Join-Path `$SourceDir "$ShortcutVersion.ini") -Destination `$VersionFolder -Recurse -Force -ErrorAction Stop
 "@ | Set-Content -Path $InstallScriptPath
 
     # Log the creation of the install script
@@ -1379,11 +1718,15 @@ if ($UserInput.ActionType -eq "CopyFileFolder") {
 
     # Create Uninstall file for Intune
     @"
-    # Uninstall_$ShortcutName.ps1
-    # Remove the item from the Public Desktop folder
+# Uninstall_$ShortcutName.ps1
+# Remove the item from every location it was deployed to
+`$Destinations  = @($DeployFoldersLiteral)
+`$VersionFolder = "$ShortcutVersionPath"
 
-    Remove-Item -Path "$PublicDesktopFolder\$NewFileNameWithExtension" -Recurse -Force -ErrorAction Stop
-    Remove-Item -Path "$ShortcutVersionPath\$ShortcutVersion.ini" -Recurse -Force -ErrorAction Stop
+foreach (`$dest in `$Destinations) {
+    Remove-Item -Path (Join-Path `$dest "$NewFileNameWithExtension") -Recurse -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -Path (Join-Path `$VersionFolder "$ShortcutVersion.ini") -Force -ErrorAction SilentlyContinue
 "@ | Set-Content -Path $UninstallScriptPath
 
     # Log the creation of the uninstall script
@@ -1391,17 +1734,23 @@ if ($UserInput.ActionType -eq "CopyFileFolder") {
 
     # Create Detection file for Intune
     @"
-    # Detection_$ShortcutName.ps1
-    # Detection Script for $ShortcutName (Copy File/Folder)
+# Detection_$ShortcutName.ps1
+# Detection Script for $ShortcutName (Copy File/Folder)
+`$Destinations  = @($DeployFoldersLiteral)
+`$VersionFolder = "$ShortcutVersionPath"
 
-    # Check if the version file and item are present
-    if ((Test-Path "$ShortcutVersionPath\$ShortcutVersion.ini") -and (Test-Path "$PublicDesktopFolder\$NewFileNameWithExtension")) {
-        Write-Host "Version .ini file and item installation detected."
-        exit 0
-    } else {
-        Write-Host "Version .ini file or item installation not detected."
-        exit 1
-    }
+`$detected = Test-Path (Join-Path `$VersionFolder "$ShortcutVersion.ini")
+foreach (`$dest in `$Destinations) {
+    if (-not (Test-Path (Join-Path `$dest "$NewFileNameWithExtension"))) { `$detected = `$false }
+}
+
+if (`$detected) {
+    Write-Host "Version .ini file and item installation detected."
+    exit 0
+} else {
+    Write-Host "Version .ini file or item installation not detected."
+    exit 1
+}
 "@ | Set-Content -Path $DetectionScriptPath
 
     # Log the creation of the detection script
@@ -1423,7 +1772,7 @@ if ($UserInput.ActionType -eq "CopyFileFolder") {
             } else {
                 $Shortcut.TargetPath = $ShortcutTarget
             }
-            $Shortcut.IconLocation = "%ALLUSERSPROFILE%\ShortcutsIcons\$ShortcutName.ico"
+            $Shortcut.IconLocation = "$IconLocationRoot\$ShortcutName.ico"
             $Shortcut.Save()
             Write-Log -Message "Created shortcut: $ShortcutPath" -LogFile $Script:LogFile
         }
@@ -1444,42 +1793,67 @@ if ($UserInput.ActionType -eq "CopyFileFolder") {
         #===========
         # Build Install script content
         @"
-        # Install_$ShortcutName.ps1
-        # Create shortcut
-        # Copy shortcut to Public Desktop folder
-        Copy-Item -Path ".\$ShortcutName.lnk" -Destination "$PublicDesktopFolder" -Recurse -Force -ErrorAction Stop
-        if (-not (Test-Path "$ShortcutIconPath")){New-Item -ItemType Directory -Path "$ShortcutIconPath" -Force | Out-Null}
-        Copy-Item -Path ".\$ShortcutName.ico" -Destination "$ShortcutIconPath" -Recurse -Force -ErrorAction Stop
-        if (-not (Test-Path "$ShortcutVersionPath")){New-Item -ItemType Directory -Path "$ShortcutVersionPath" -Force | Out-Null}
-        Copy-Item -Path ".\$ShortcutVersion.ini" -Destination "$ShortcutVersionPath" -Recurse -Force | Out-Null
+# Install_$ShortcutName.ps1
+# Deploy the shortcut, its icon and the version stamp ($($UserInput.DeployScope) scope)
+
+# Source files sit beside this script. Resolve them against the script's own
+# folder rather than ".\", which points at whatever working directory the caller
+# happened to have - that is the content folder under Intune, but not when the
+# script is run by hand or elevated, where it becomes C:\Windows\System32.
+`$SourceDir = if (`$PSScriptRoot) { `$PSScriptRoot } else { Split-Path -Parent `$MyInvocation.MyCommand.Definition }
+
+`$Destinations   = @($DeployFoldersLiteral)
+`$IconFolder     = "$ShortcutIconPath"
+`$VersionFolder  = "$ShortcutVersionPath"
+
+if (-not (Test-Path `$IconFolder)) { New-Item -ItemType Directory -Path `$IconFolder -Force | Out-Null }
+Copy-Item -Path (Join-Path `$SourceDir "$ShortcutName.ico") -Destination `$IconFolder -Force -ErrorAction Stop
+
+foreach (`$dest in `$Destinations) {
+    if (-not (Test-Path `$dest)) { New-Item -ItemType Directory -Path `$dest -Force | Out-Null }
+    Copy-Item -Path (Join-Path `$SourceDir "$ShortcutName.lnk") -Destination `$dest -Force -ErrorAction Stop
+}
+
+if (-not (Test-Path `$VersionFolder)) { New-Item -ItemType Directory -Path `$VersionFolder -Force | Out-Null }
+Copy-Item -Path (Join-Path `$SourceDir "$ShortcutVersion.ini") -Destination `$VersionFolder -Force -ErrorAction Stop
 "@ | Set-Content -Path $InstallScriptPath
         Write-Log -Message "Created install script: $InstallScriptPath" -LogFile $Script:LogFile
 
         # Build Uninstall script content
         @"
-        # Uninstall_$ShortcutName.ps1
-        # Remove shortcut from Public Desktop folder
-        Remove-Item -Path "$PublicDesktopFolder\$ShortcutName.lnk" -Force -ErrorAction SilentlyContinue
+# Uninstall_$ShortcutName.ps1
+# Remove the shortcut from every location, plus the icon and version stamp
+`$Destinations  = @($DeployFoldersLiteral)
+`$IconFolder    = "$ShortcutIconPath"
+`$VersionFolder = "$ShortcutVersionPath"
 
-        # Remove icon from centralized icon path
-        Remove-Item -Path "$ShortcutIconPath\$ShortcutName.ico" -Force -ErrorAction SilentlyContinue
-
-        # Remove version file
-        Remove-Item -Path "$ShortcutVersionPath\$ShortcutVersion.ini" -Force -ErrorAction SilentlyContinue
+foreach (`$dest in `$Destinations) {
+    Remove-Item -Path (Join-Path `$dest "$ShortcutName.lnk") -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -Path (Join-Path `$IconFolder "$ShortcutName.ico") -Force -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path `$VersionFolder "$ShortcutVersion.ini") -Force -ErrorAction SilentlyContinue
 "@ | Set-Content -Path $UninstallScriptPath
         Write-Log -Message "Created uninstall script: $UninstallScriptPath" -LogFile $Script:LogFile
 
         # Create Detection file for Intune ###
         @"
-        # Detection_$ShortcutName.ps1
-        # Detection Script for $ShortcutName
-        if ((Test-Path "$ShortcutVersionPath\$ShortcutVersion.ini") -and (Test-Path "$PublicDesktopFolder\$ShortcutName.lnk")) {
-            Write-Host "Version .ini file and Shortcut installation detected."
-            exit 0
-        } else {
-            Write-Host "Version .ini file and Shortcut installation not detected."
-            exit 1
-        }
+# Detection_$ShortcutName.ps1
+# Detection Script for $ShortcutName
+`$Destinations  = @($DeployFoldersLiteral)
+`$VersionFolder = "$ShortcutVersionPath"
+
+`$detected = Test-Path (Join-Path `$VersionFolder "$ShortcutVersion.ini")
+foreach (`$dest in `$Destinations) {
+    if (-not (Test-Path (Join-Path `$dest "$ShortcutName.lnk"))) { `$detected = `$false }
+}
+
+if (`$detected) {
+    Write-Host "Version .ini file and Shortcut installation detected."
+    exit 0
+} else {
+    Write-Host "Version .ini file and Shortcut installation not detected."
+    exit 1
+}
 "@ | Set-Content -Path $DetectionScriptPath
         Write-Log -Message "Created detection script: $DetectionScriptPath" -LogFile $Script:LogFile
 
@@ -1534,43 +1908,74 @@ elseif ($UserInput.ActionType -eq "DropFileShortcut") {
 
     # Install script
     @"
-    # Install_$ShortcutName.ps1
-    # 1. Ensure destination folder exists and copy the file there
-    if (-not (Test-Path "$DropDestFolder")) { New-Item -ItemType Directory -Path "$DropDestFolder" -Force | Out-Null }
-    Copy-Item -Path ".\$DropDeployedName" -Destination "$DropDestFolder" -Force -ErrorAction Stop
-    # 2. Copy icon to centralised icon folder
-    if (-not (Test-Path "$ShortcutIconPath")) { New-Item -ItemType Directory -Path "$ShortcutIconPath" -Force | Out-Null }
-    Copy-Item -Path ".\$ShortcutName.ico" -Destination "$ShortcutIconPath" -Force -ErrorAction Stop
-    # 3. Place the shortcut on the Public Desktop
-    Copy-Item -Path ".\$ShortcutName.lnk" -Destination "$PublicDesktopFolder" -Force -ErrorAction Stop
-    # 4. Version tracking
-    if (-not (Test-Path "$ShortcutVersionPath")) { New-Item -ItemType Directory -Path "$ShortcutVersionPath" -Force | Out-Null }
-    Copy-Item -Path ".\$ShortcutVersion.ini" -Destination "$ShortcutVersionPath" -Force -ErrorAction Stop
+# Install_$ShortcutName.ps1
+# Drop the file, then place a shortcut to it ($($UserInput.DeployScope) scope)
+
+# Source files sit beside this script. Resolve them against the script's own
+# folder rather than ".\", which points at whatever working directory the caller
+# happened to have - that is the content folder under Intune, but not when the
+# script is run by hand or elevated, where it becomes C:\Windows\System32.
+`$SourceDir = if (`$PSScriptRoot) { `$PSScriptRoot } else { Split-Path -Parent `$MyInvocation.MyCommand.Definition }
+
+`$Destinations   = @($DeployFoldersLiteral)
+`$DropFolder     = "$DropDestFolder"
+`$IconFolder     = "$ShortcutIconPath"
+`$VersionFolder  = "$ShortcutVersionPath"
+
+# 1. Ensure destination folder exists and copy the file there
+if (-not (Test-Path `$DropFolder)) { New-Item -ItemType Directory -Path `$DropFolder -Force | Out-Null }
+Copy-Item -Path (Join-Path `$SourceDir "$DropDeployedName") -Destination `$DropFolder -Force -ErrorAction Stop
+
+# 2. Copy icon to the icon folder
+if (-not (Test-Path `$IconFolder)) { New-Item -ItemType Directory -Path `$IconFolder -Force | Out-Null }
+Copy-Item -Path (Join-Path `$SourceDir "$ShortcutName.ico") -Destination `$IconFolder -Force -ErrorAction Stop
+
+# 3. Place the shortcut in each chosen location
+foreach (`$dest in `$Destinations) {
+    if (-not (Test-Path `$dest)) { New-Item -ItemType Directory -Path `$dest -Force | Out-Null }
+    Copy-Item -Path (Join-Path `$SourceDir "$ShortcutName.lnk") -Destination `$dest -Force -ErrorAction Stop
+}
+
+# 4. Version tracking
+if (-not (Test-Path `$VersionFolder)) { New-Item -ItemType Directory -Path `$VersionFolder -Force | Out-Null }
+Copy-Item -Path (Join-Path `$SourceDir "$ShortcutVersion.ini") -Destination `$VersionFolder -Force -ErrorAction Stop
 "@ | Set-Content -Path $InstallScriptPath
     Write-Log -Message "Created install script: $InstallScriptPath" -LogFile $Script:LogFile
 
     # Uninstall script
     @"
-    # Uninstall_$ShortcutName.ps1
-    Remove-Item -Path "$PublicDesktopFolder\$ShortcutName.lnk"    -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$ShortcutIconPath\$ShortcutName.ico"        -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$DropDeployedPath"                           -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$ShortcutVersionPath\$ShortcutVersion.ini"  -Force -ErrorAction SilentlyContinue
+# Uninstall_$ShortcutName.ps1
+`$Destinations  = @($DeployFoldersLiteral)
+`$IconFolder    = "$ShortcutIconPath"
+`$VersionFolder = "$ShortcutVersionPath"
+
+foreach (`$dest in `$Destinations) {
+    Remove-Item -Path (Join-Path `$dest "$ShortcutName.lnk") -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -Path (Join-Path `$IconFolder "$ShortcutName.ico") -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "$DropDeployedPath" -Force -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path `$VersionFolder "$ShortcutVersion.ini") -Force -ErrorAction SilentlyContinue
 "@ | Set-Content -Path $UninstallScriptPath
     Write-Log -Message "Created uninstall script: $UninstallScriptPath" -LogFile $Script:LogFile
 
     # Detection script
     @"
-    # Detection_$ShortcutName.ps1
-    if ((Test-Path "$ShortcutVersionPath\$ShortcutVersion.ini") -and
-        (Test-Path "$PublicDesktopFolder\$ShortcutName.lnk")    -and
-        (Test-Path "$DropDeployedPath")) {
-        Write-Host "Version file, shortcut, and deployed file all detected."
-        exit 0
-    } else {
-        Write-Host "One or more components not detected."
-        exit 1
-    }
+# Detection_$ShortcutName.ps1
+`$Destinations  = @($DeployFoldersLiteral)
+`$VersionFolder = "$ShortcutVersionPath"
+
+`$detected = (Test-Path (Join-Path `$VersionFolder "$ShortcutVersion.ini")) -and (Test-Path "$DropDeployedPath")
+foreach (`$dest in `$Destinations) {
+    if (-not (Test-Path (Join-Path `$dest "$ShortcutName.lnk"))) { `$detected = `$false }
+}
+
+if (`$detected) {
+    Write-Host "Version file, shortcut, and deployed file all detected."
+    exit 0
+} else {
+    Write-Host "One or more components not detected."
+    exit 1
+}
 "@ | Set-Content -Path $DetectionScriptPath
     Write-Log -Message "Created detection script: $DetectionScriptPath" -LogFile $Script:LogFile
 }
@@ -1617,8 +2022,11 @@ function Show-PostPackageGUI {
     $Form.StartPosition = 'CenterScreen'
     $Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
     $Form.MaximizeBox = $true
-    $Form.MinimizeBox = $false
-    $Form.TopMost = $true
+    # This window sticks around while the user runs test installs, so it behaves
+    # like a normal window: raised once when it opens (below), then free to be
+    # covered up or minimised out of the way.
+    $Form.MinimizeBox = $true
+    $Form.Add_Shown({ Show-FormInForeground -Form $this })
 
     $FontHeader = [System.Drawing.Font]::new("Microsoft Sans Serif", 12, [System.Drawing.FontStyle]::Bold)
     $FontNormal = [System.Drawing.Font]::new("Microsoft Sans Serif", 10)
@@ -1641,6 +2049,7 @@ function Show-PostPackageGUI {
     $Form.ClientSize = New-Object System.Drawing.Size($contentWidth, 500)
 
     # Capture params into locals for safe closure inside scriptblocks
+    $localForm        = $Form
     $localWorkingDir  = $WorkingDir
     $localShortcutName = $ShortcutName
     $localProjectFolder = $ProjectFolder
@@ -1669,7 +2078,6 @@ function Show-PostPackageGUI {
     $lblProject.AutoEllipsis = $true
     $lblProject.Width = $Form.ClientSize.Width - 40
     $lblProject.Height = 18
-    $lblProject.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $lblProject.Font = $FontSmall
     $Form.Controls.Add($lblProject)
     $yPos += 20
@@ -1682,7 +2090,6 @@ function Show-PostPackageGUI {
     $lblWorking.AutoEllipsis = $true
     $lblWorking.Width = $Form.ClientSize.Width - 40
     $lblWorking.Height = 18
-    $lblWorking.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $lblWorking.Font = $FontSmall
     $Form.Controls.Add($lblWorking)
     $yPos += 26
@@ -1690,7 +2097,6 @@ function Show-PostPackageGUI {
     $sep1 = New-Object System.Windows.Forms.Label
     $sep1.Text = ""; $sep1.Left = 20; $sep1.Top = $yPos
     $sep1.Width = $Form.ClientSize.Width - 40; $sep1.Height = 2
-    $sep1.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $sep1.BorderStyle = [System.Windows.Forms.BorderStyle]::Fixed3D
     $Form.Controls.Add($sep1)
     $yPos += 12
@@ -1708,7 +2114,6 @@ function Show-PostPackageGUI {
     $lblTestInfo.Left = 20; $lblTestInfo.Top = $yPos
     $lblTestInfo.Width = $Form.ClientSize.Width - 40; $lblTestInfo.Height = 30
     $lblTestInfo.AutoSize = $false; $lblTestInfo.Font = $FontSmall
-    $lblTestInfo.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $Form.Controls.Add($lblTestInfo)
     $yPos += 34
 
@@ -1716,7 +2121,6 @@ function Show-PostPackageGUI {
     $txtStatus = New-Object System.Windows.Forms.RichTextBox
     $txtStatus.Left = 20; $txtStatus.Top = $yPos
     $txtStatus.Width = $Form.ClientSize.Width - 40; $txtStatus.Height = 80
-    $txtStatus.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $txtStatus.ReadOnly = $true
     $txtStatus.Font = [System.Drawing.Font]::new("Consolas", 9)
     $txtStatus.BackColor = [System.Drawing.Color]::FromArgb(30,30,30)
@@ -1738,6 +2142,7 @@ function Show-PostPackageGUI {
         $profilesRoot = [System.IO.Path]::GetFullPath("$env:SystemDrive\Users")
         if ($localWorkingDir.StartsWith($profilesRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
             $choice = Show-ChoicePrompt `
+                -Owner $localForm `
                 -Options @("Copy to C:\Temp and test") `
                 -Title "Project Folder Not Accessible to Admin Account" `
                 -IconType "Warning" `
@@ -1766,6 +2171,7 @@ function Show-PostPackageGUI {
             }
             catch {
                 [System.Windows.Forms.MessageBox]::Show(
+                    $localForm,
                     "Could not stage the working files to C:\Temp.`n`n$($_.Exception.Message)",
                     "Staging Failed",
                     [System.Windows.Forms.MessageBoxButtons]::OK,
@@ -1788,11 +2194,22 @@ function Show-PostPackageGUI {
             # Elevated processes can't redirect stdout/stderr directly, so we capture
             # output to a file and read it back after the process exits. It lives beside
             # the scripts being run, so an admin on another account can still write it.
+            #
+            # '*>&1' merges every stream into the pipeline, not just errors. The
+            # generated scripts report through Write-Host, which goes to the
+            # information stream - with '2>&1' none of it reached Tee-Object and the
+            # box showed an exit code with no explanation above it.
             $tempOut = Join-Path -Path $runDir -ChildPath "_TestOutput_$Label.txt"
 
+            # The trailing 'exit $LASTEXITCODE' is what makes the exit code mean
+            # anything. Without it powershell.exe reports its own success at running
+            # the pipeline - always 0 - and swallows the script's own exit code, so a
+            # detection script correctly reporting "not installed" with exit 1 came
+            # back as 0. A script that throws still aborts the block before the exit
+            # runs, which leaves powershell.exe returning its own failure code.
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName       = "powershell.exe"
-            $psi.Arguments      = "-ExecutionPolicy Bypass -Command `"& { `$ErrorActionPreference='Continue'; & '$ScriptPath' 2>&1 | Tee-Object -FilePath '$tempOut' }`""
+            $psi.Arguments      = "-ExecutionPolicy Bypass -Command `"& { `$ErrorActionPreference='Continue'; & '$ScriptPath' *>&1 | Tee-Object -FilePath '$tempOut'; exit `$LASTEXITCODE }`""
             $psi.WorkingDirectory = $runDir
             $psi.Verb           = "runas"          # triggers UAC elevation
             $psi.UseShellExecute = $true           # required for runas verb
@@ -1808,14 +2225,28 @@ function Show-PostPackageGUI {
                 if ($output) { $txtStatus.AppendText($output.TrimEnd() + "`n") }
             }
 
-            if ($proc.ExitCode -eq 0) {
+            # Spell out what the code means. Detection inverts the usual reading:
+            # Intune treats 0 as "already installed, do nothing" and non-zero as
+            # "not installed, go ahead" - so for Detection a 1 is an ordinary
+            # answer, not a failure, and is not coloured like one.
+            if ($Label -eq "Detection") {
+                if ($proc.ExitCode -eq 0) {
+                    $txtStatus.SelectionColor = [System.Drawing.Color]::LightGreen
+                    $verdict = "DETECTED - Intune would treat this machine as already installed"
+                } else {
+                    $txtStatus.SelectionColor = [System.Drawing.Color]::Gold
+                    $verdict = "NOT DETECTED - Intune would install onto this machine"
+                }
+            } elseif ($proc.ExitCode -eq 0) {
                 $txtStatus.SelectionColor = [System.Drawing.Color]::LightGreen
+                $verdict = "$Label succeeded"
             } else {
                 $txtStatus.SelectionColor = [System.Drawing.Color]::OrangeRed
+                $verdict = "$Label FAILED"
             }
-            $txtStatus.AppendText("Exit code: $($proc.ExitCode)`n")
+            $txtStatus.AppendText("$verdict  (exit code $($proc.ExitCode))`n")
             $txtStatus.SelectionColor = [System.Drawing.Color]::LightGreen
-            Write-Log -Message "Local test [$Label] completed. Exit code: $($proc.ExitCode)" -LogFile $localLogFile
+            Write-Log -Message "Local test [$Label] completed. Exit code: $($proc.ExitCode) - $verdict" -LogFile $localLogFile
         } catch {
             # User cancelled UAC prompt or other launch error
             $txtStatus.SelectionColor = [System.Drawing.Color]::OrangeRed
@@ -1875,7 +2306,6 @@ function Show-PostPackageGUI {
     $sep2 = New-Object System.Windows.Forms.Label
     $sep2.Text = ""; $sep2.Left = 20; $sep2.Top = $yPos
     $sep2.Width = $Form.ClientSize.Width - 40; $sep2.Height = 2
-    $sep2.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $sep2.BorderStyle = [System.Windows.Forms.BorderStyle]::Fixed3D
     $Form.Controls.Add($sep2)
     $yPos += 12
@@ -1893,7 +2323,6 @@ function Show-PostPackageGUI {
     $lblCleanupInfo.Left = 20; $lblCleanupInfo.Top = $yPos
     $lblCleanupInfo.Width = $Form.ClientSize.Width - 40; $lblCleanupInfo.Height = 28
     $lblCleanupInfo.AutoSize = $false; $lblCleanupInfo.Font = $FontSmall
-    $lblCleanupInfo.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $lblCleanupInfo.ForeColor = [System.Drawing.Color]::DimGray
     $Form.Controls.Add($lblCleanupInfo)
     $yPos += 30
@@ -1902,7 +2331,6 @@ function Show-PostPackageGUI {
     $lstFiles = New-Object System.Windows.Forms.ListBox
     $lstFiles.Left = 20; $lstFiles.Top = $yPos
     $lstFiles.Width = $Form.ClientSize.Width - 40; $lstFiles.Height = 110
-    $lstFiles.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right -bor [System.Windows.Forms.AnchorStyles]::Bottom
     $lstFiles.Font = [System.Drawing.Font]::new("Consolas", 9)
     $lstFiles.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
     $lstFiles.SelectionMode = [System.Windows.Forms.SelectionMode]::None
@@ -1933,7 +2361,6 @@ function Show-PostPackageGUI {
     $btnRefresh.Text = "↻  Refresh"
     $btnRefresh.Left = 20; $btnRefresh.Top = $yPos
     $btnRefresh.Width = 110; $btnRefresh.Height = 32; $btnRefresh.Font = $FontNormal
-    $btnRefresh.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $btnRefresh.Add_Click({ & $PopulateFileList })
     $Form.Controls.Add($btnRefresh)
 
@@ -1941,7 +2368,6 @@ function Show-PostPackageGUI {
     $btnOpenFolder.Text = "📂  Open Temp Folder"
     $btnOpenFolder.Left = $btnRefresh.Right + 10; $btnOpenFolder.Top = $yPos
     $btnOpenFolder.Width = 180; $btnOpenFolder.Height = 32; $btnOpenFolder.Font = $FontNormal
-    $btnOpenFolder.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $btnOpenFolder.Add_Click({ Start-Process explorer.exe -ArgumentList $localWorkingDir })
     $Form.Controls.Add($btnOpenFolder)
 
@@ -1952,10 +2378,10 @@ function Show-PostPackageGUI {
     $btnDelete.BackColor = [System.Drawing.Color]::FromArgb(196,43,28)
     $btnDelete.ForeColor = [System.Drawing.Color]::White
     $btnDelete.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-    $btnDelete.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $btnDelete.Add_Click({
         if (-not (Test-Path $localWorkingDir)) {
             [System.Windows.Forms.MessageBox]::Show(
+                $localForm,
                 "TempWorkingDir no longer exists — nothing to delete.",
                 "Already Deleted",
                 [System.Windows.Forms.MessageBoxButtons]::OK,
@@ -1970,6 +2396,7 @@ function Show-PostPackageGUI {
         $fileList = $fileLines -join "`n"
 
         $confirm = [System.Windows.Forms.MessageBox]::Show(
+            $localForm,
             "The following files inside TempWorkingDir will be permanently deleted:`n`n$fileList`n`nYour project folder and .intunewin file are NOT affected.`n`nProceed?",
             "Confirm — Delete TempWorkingDir only",
             [System.Windows.Forms.MessageBoxButtons]::YesNo,
@@ -1987,6 +2414,7 @@ function Show-PostPackageGUI {
                 & $PopulateFileList
             } catch {
                 [System.Windows.Forms.MessageBox]::Show(
+                    $localForm,
                     "Failed to delete: $($_.Exception.Message)", "Error",
                     [System.Windows.Forms.MessageBoxButtons]::OK,
                     [System.Windows.Forms.MessageBoxIcon]::Error)
@@ -2001,13 +2429,26 @@ function Show-PostPackageGUI {
     $btnClose.Text = "Close"
     $btnClose.Width = 90; $btnClose.Height = 30
     $btnClose.Left = $Form.ClientSize.Width - 110; $btnClose.Top = $yPos
-    $btnClose.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
     $btnClose.Font = $FontNormal
     $btnClose.Add_Click({ $Form.Close() })
     $Form.Controls.Add($btnClose)
 
     $yPos += $btnClose.Height + 20
     $Form.ClientSize = New-Object System.Drawing.Size($Form.ClientSize.Width, $yPos)
+
+    # Anchors are applied only now, once the form is its final size. Setting them
+    # during layout would make every Bottom-anchored control shift by the
+    # difference between the placeholder height and this one, pushing the button
+    # rows off the bottom of the window.
+    $anchorTLR = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    $anchorBL  = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
+    foreach ($c in @($lblProject, $lblWorking, $sep1, $lblTestInfo, $txtStatus, $sep2, $lblCleanupInfo)) {
+        $c.Anchor = $anchorTLR
+    }
+    # The file list soaks up any extra height.
+    $lstFiles.Anchor = $anchorTLR -bor [System.Windows.Forms.AnchorStyles]::Bottom
+    foreach ($c in @($btnRefresh, $btnOpenFolder, $btnDelete)) { $c.Anchor = $anchorBL }
+    $btnClose.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
 
     # Everything above is laid out for this size, so treat it as the floor. The
     # window can be grown freely from here; the file list takes up the extra room.

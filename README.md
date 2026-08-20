@@ -1,13 +1,11 @@
-# Based on ShortCut_CreatorV2 by Shehab1Noaman
-# Source: https://github.com/Shehab1Noaman/Community/tree/main/ShortCut_CreatorV2
+# Intune Desktop Shortcut Creator
 
-All original credit for the concept and the V2 implementation goes to **Shehab1Noaman**.
+<sub>Based on [ShortCut_CreatorV2](https://github.com/Shehab1Noaman/Community/tree/main/ShortCut_CreatorV2)
+by **Shehab1Noaman** — all original credit for the concept and the V2 implementation goes to them.
 This repository is a fork/extension of that work, kept here so improvements can be tracked
-separately. Please refer to the upstream repository for the canonical original version.
+separately; see the upstream repository for the canonical original version.</sub>
 
 ---
-
-## Intune Desktop Shortcut Creator
 
 A PowerShell + WinForms tool that packages desktop shortcuts (and arbitrary files/folders)
 into `.intunewin` Win32 apps ready for upload to Microsoft Intune. It generates the install,
@@ -27,12 +25,34 @@ For a given application/shortcut name, the tool creates:
 | `IntuneInstructions_<Name>.txt` | The exact Install/Uninstall commands to paste into Intune |
 | `Install_<Name>.intunewin` | The packaged Win32 app |
 
-### Deployment paths used on the endpoint
+### Deployment scope and locations
 
-- Shortcuts: `C:\Users\Public\Desktop`
-- Icons: `C:\ProgramData\ShortcutsIcons`
-- Version stamps: `C:\ProgramData\ShortcutsVersion\<Name>`
-- Dropped files: whatever destination folder you choose (default `C:\Users\Public\Shortcuts`)
+Pick who the app installs for, and where the shortcut lands. Both are set in the **Deployment**
+box on the main window.
+
+| | All users (system) | Current user |
+| --- | --- | --- |
+| Desktop | `C:\Users\Public\Desktop` | `%USERPROFILE%\Desktop` |
+| Start Menu | `C:\ProgramData\Microsoft\Windows\Start Menu\Programs` | `%APPDATA%\Microsoft\Windows\Start Menu\Programs` |
+| Icons | `C:\ProgramData\ShortcutsIcons` | `%APPDATA%\ShortcutsIcons` |
+| Version stamps | `C:\ProgramData\ShortcutsVersion\<Name>` | `%APPDATA%\ShortcutsVersion\<Name>` |
+
+Desktop and Start Menu are independent checkboxes — tick either or both, and the install,
+uninstall and detection scripts all cover every location you chose.
+
+Per-user installs keep everything under `%APPDATA%` rather than `ProgramData`, because a standard
+user cannot write to `ProgramData`. The generated scripts leave `$env:APPDATA` and
+`$env:USERPROFILE` unexpanded so they resolve for whoever the app installs for, not for whoever
+built the package.
+
+> **Match the Intune install behaviour to the scope.** A per-user package must be assigned with
+> **Install behavior: User**, and an all-users package with **System**. Get this wrong and the
+> paths resolve for the wrong account. The window shows a reminder, and
+> `IntuneInstructions_<Name>.txt` records the required setting along with the exact folders the
+> package deploys to.
+
+Dropped files (Drop File + Create Shortcut mode) go to whatever destination folder you choose,
+default `C:\Users\Public\Shortcuts`.
 
 ---
 
@@ -66,12 +86,13 @@ confirm before it is replaced.
 ## Supported modes
 
 1. **Create Shortcut** — target can be a URL, a local `.exe` path, or an MS Store app ID
-   (AppUserModelID). Places a `.lnk` on the Public Desktop.
-2. **Copy File/Folder** — copies a chosen file or folder to the Public Desktop and manages it
-   as a Win32 app.
+   (AppUserModelID). Places a `.lnk` on the desktop, the Start Menu, or both.
+2. **Copy File/Folder** — copies a chosen file or folder to the desktop, the Start Menu, or
+   both, and manages it as a Win32 app. Useful for deploying a pre-made `.lnk`, or a folder of
+   links, straight into the Start Menu.
 3. **Drop File + Create Shortcut** — deploys a file to a destination folder of your choosing,
-   then puts a shortcut to it on the Public Desktop. Uninstall removes the file, the shortcut,
-   the icon and the version stamp.
+   then puts a shortcut to it on the desktop, the Start Menu, or both. Uninstall removes the
+   file, every shortcut, the icon and the version stamp.
 
 ### Icons
 
@@ -181,22 +202,24 @@ These exact commands are also written to `IntuneInstructions_<Name>.txt` for eac
 - Icons can be supplied as PNG/JPG and are converted to multi-resolution `.ico` automatically,
   with a preview in the GUI
 - Path fields are editable rather than read-only, and support Ctrl+A
+- Folder pickers use the modern Explorer dialog (navigation pane, address bar, search) instead
+  of the legacy Win95-style folder tree
 - Added the post-package window: elevated local test runs for Install/Detection/Uninstall, and
   reviewable cleanup of the working files
 - Local testing detects project folders inside a user profile and offers to stage the run from
   `C:\Temp`, cleaning up afterwards, instead of refusing to run
-- The post-package window is resizable and sizes itself to fit long project paths
+- Both main windows are resizable and size themselves to their content, so nothing is clipped
 - A missing `IntuneWinAppUtil.exe` is detected at startup and can be downloaded from Microsoft's
   official repository, instead of failing once the form is already filled in
 - An outdated `IntuneWinAppUtil.exe` is detected too, via a weekly hash comparison against the
   published copy, with a one-click update
+- Shortcuts can be deployed per-user under `%APPDATA%` as well as system-wide, with icon and
+  version-stamp paths following the chosen scope
+- Shortcuts can be placed in the Start Menu as well as, or instead of, the desktop
 
 ## Planned improvements
 
-- [ ] Per-user (`%APPDATA%`) shortcut option alongside Public Desktop
-- [ ] Start Menu shortcut support
-- [ ] Batch/CSV-driven packaging for multiple shortcuts in one run
-- [ ] Command-line/unattended mode with no GUI
+Nothing outstanding right now.
 
 ## License
 
